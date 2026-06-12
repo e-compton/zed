@@ -28,7 +28,7 @@ use gpui::{
 };
 use language::line_diff;
 use markdown::{Markdown, MarkdownElement};
-use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
+use menu::{SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use picker::{Picker, PickerDelegate};
 use project::{
     ProjectPath,
@@ -1376,6 +1376,19 @@ pub struct GitGraph {
 
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
+        // Preserve the selection across reloads by re-resolving the sha once
+        // the graph data arrives; an unresolved explicit selection wins.
+        if self.pending_select_sha.is_none() {
+            self.pending_select_sha = self
+                .selected_entry_idx
+                .and_then(|idx| self.graph_data.commits.get(idx))
+                .map(|commit| commit.data.sha);
+        }
+        self.selected_entry_idx = None;
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self.changed_files_expanded_dirs.clear();
+        self._commit_diff_task = None;
         self.graph_data.clear();
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
@@ -1646,6 +1659,7 @@ impl GitGraph {
                         {
                             self.select_entry(pending_sha_index, ScrollStrategy::Nearest, cx);
                         }
+                        self.select_newest_if_unselected(cx);
                         let count = match self.graph_data.max_commit_count {
                             AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
                                 count
@@ -1691,6 +1705,7 @@ impl GitGraph {
                             self.select_entry(pending_selection_index, ScrollStrategy::Nearest, cx);
                             self.pending_select_sha.take();
                         }
+                        self.select_newest_if_unselected(cx);
 
                         cx.notify();
                     }
@@ -1701,14 +1716,12 @@ impl GitGraph {
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
                 if repository.read(cx).scan_id > 1 {
-                    self.pending_select_sha = None;
                     self.invalidate_state(cx);
                 }
             }
             RepositoryEvent::StashEntriesChanged if self.log_source == LogSource::All => {
                 // Stash entries initial's scan id is 2, so we don't want to invalidate the graph before that
                 if repository.read(cx).scan_id > 2 {
-                    self.pending_select_sha = None;
                     self.invalidate_state(cx);
                 }
             }
@@ -1963,17 +1976,20 @@ impl GitGraph {
             .collect()
     }
 
-    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
-        self.selected_entry_idx = None;
-        self.selected_commit_diff = None;
-        self.selected_commit_diff_stats = None;
-        self.changed_files_expanded_dirs.clear();
-        cx.emit(ItemEvent::Edit);
-        cx.notify();
-    }
-
     fn select_first(&mut self, _: &SelectFirst, _window: &mut Window, cx: &mut Context<Self>) {
         self.select_entry(0, ScrollStrategy::Nearest, cx);
+    }
+
+    /// The details panel is always visible, so default to the newest commit
+    /// when nothing else has claimed the selection. A pending sha selection
+    /// is still resolving and wins once it loads.
+    fn select_newest_if_unselected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_entry_idx.is_none()
+            && self.pending_select_sha.is_none()
+            && !self.graph_data.commits.is_empty()
+        {
+            self.select_entry(0, ScrollStrategy::Nearest, cx);
+        }
     }
 
     fn select_prev(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
@@ -2867,22 +2883,6 @@ impl GitGraph {
                     .w_full()
                     .p_2()
                     .gap_2()
-                    .child(
-                        div().absolute().top_2().right_2().child(
-                            IconButton::new("close-detail", IconName::Close)
-                                .icon_size(IconSize::Small)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_entry_idx = None;
-                                    this.selected_commit_diff = None;
-                                    this.selected_commit_diff_stats = None;
-                                    this.selected_commit_message = None;
-                                    this._selected_commit_message_task = None;
-                                    this.changed_files_expanded_dirs.clear();
-                                    this._commit_diff_task = None;
-                                    cx.notify();
-                                })),
-                        ),
-                    )
                     .child(
                         v_flex()
                             .py_1()
@@ -4152,7 +4152,6 @@ impl Render for GitGraph {
             }))
             .on_action(cx.listener(Self::copy_selected_commit_sha))
             .on_action(cx.listener(Self::copy_selected_commit_tag))
-            .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.search_state
                     .editor
@@ -6959,8 +6958,9 @@ mod tests {
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.graph_data.commits.len(), 10);
         });
+        // The newest commit is selected by default once the graph loads.
         git_graph.read_with(&*cx, |graph, _| {
-            assert_eq!(graph.selected_entry_idx, None);
+            assert_eq!(graph.selected_entry_idx, Some(0));
         });
 
         git_graph.update_in(cx, |graph, window, cx| {
