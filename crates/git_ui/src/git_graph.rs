@@ -319,8 +319,8 @@ struct ChangedFileTreeStatusEntry {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ChangedFilesViewMode {
-    Flat,
     #[default]
+    Flat,
     Tree,
 }
 
@@ -583,6 +583,10 @@ actions!(
         ScrollDown,
         /// Toggles the selected commit's changed files between flat and tree views.
         ToggleChangedFilesView,
+        /// Opens the diff for the first changed file of the selected commit.
+        OpenFirstChangedFile,
+        /// Closes the changed-file diff and returns to the graph.
+        CloseChangedFile,
     ]
 );
 
@@ -1364,6 +1368,7 @@ pub struct GitGraph {
     selected_file: Option<RepoPath>,
     file_diff_editor: Option<Entity<SplittableEditor>>,
     _file_diff_task: Option<Task<()>>,
+    pending_open_first_file: bool,
 }
 
 impl GitGraph {
@@ -1629,6 +1634,7 @@ impl GitGraph {
             selected_file: None,
             file_diff_editor: None,
             _file_diff_task: None,
+            pending_open_first_file: false,
         };
 
         this.fetch_initial_graph_data(cx);
@@ -1976,7 +1982,7 @@ impl GitGraph {
 
     fn select_first(&mut self, _: &SelectFirst, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_file.is_some() {
-            if let Some(path) = self.ordered_changed_file_paths().first().cloned() {
+            if let Some(path) = self.ordered_changed_file_paths(cx).first().cloned() {
                 self.select_file(path, window, cx);
             }
             return;
@@ -2032,7 +2038,7 @@ impl GitGraph {
 
     fn select_last(&mut self, _: &SelectLast, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_file.is_some() {
-            if let Some(path) = self.ordered_changed_file_paths().last().cloned() {
+            if let Some(path) = self.ordered_changed_file_paths(cx).last().cloned() {
                 self.select_file(path, window, cx);
             }
             return;
@@ -2045,20 +2051,41 @@ impl GitGraph {
     }
 
     /// Files visible in the changed-files list, in the order they are shown.
-    /// Used to drive arrow-key navigation while a file's diff is open.
-    fn ordered_changed_file_paths(&self) -> Vec<RepoPath> {
+    /// Used to drive arrow-key navigation while a file's diff is open. In tree
+    /// view this follows the tree's visual order and omits files inside
+    /// collapsed directories, so navigation matches what is on screen.
+    fn ordered_changed_file_paths(&self, cx: &App) -> Vec<RepoPath> {
         let Some(diff) = self.selected_commit_diff.as_ref() else {
             return Vec::new();
         };
-        let mut files = diff.files.iter().collect::<Vec<_>>();
-        if !self.changed_files_view_mode.is_tree() {
+        if self.changed_files_view_mode.is_tree() {
+            let entries = diff
+                .files
+                .iter()
+                .map(|file| ChangedFileEntry::from_commit_file(file, cx))
+                .collect();
+            build_changed_file_tree_entries(entries, &self.changed_files_expanded_dirs)
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    ChangedFileTreeEntry::File(file) => Some(file.entry.repo_path),
+                    ChangedFileTreeEntry::Directory(_) => None,
+                })
+                .collect()
+        } else {
+            let mut files = diff.files.iter().collect::<Vec<_>>();
             files.sort_by_key(|file| file.status());
+            files.into_iter().map(|file| file.path.clone()).collect()
         }
-        files.into_iter().map(|file| file.path.clone()).collect()
+    }
+
+    fn open_first_changed_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.ordered_changed_file_paths(cx).first().cloned() {
+            self.select_file(path, window, cx);
+        }
     }
 
     fn select_adjacent_file(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = self.ordered_changed_file_paths();
+        let paths = self.ordered_changed_file_paths(cx);
         if paths.is_empty() {
             return;
         }
@@ -2189,6 +2216,33 @@ impl GitGraph {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file.is_some() {
+            self.close_file_diff(window, cx);
+        }
+    }
+
+    fn open_first_changed_file_action(
+        &mut self,
+        _: &OpenFirstChangedFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_file.is_some() {
+            return;
+        }
+        if self.selected_commit_diff.is_some() {
+            self.open_first_changed_file(window, cx);
+        } else if self.selected_entry_idx.is_some() {
+            self.pending_open_first_file = true;
+        }
+    }
+
+    fn close_changed_file_action(
+        &mut self,
+        _: &CloseChangedFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.selected_file.is_some() {
             self.close_file_diff(window, cx);
         }
@@ -2349,6 +2403,7 @@ impl GitGraph {
         self.selected_file = None;
         self.file_diff_editor = None;
         self._file_diff_task = None;
+        self.pending_open_first_file = false;
         self.changed_files_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
         self.table_interaction_state.update(cx, |state, cx| {
@@ -3772,7 +3827,13 @@ impl GitGraph {
         self.select_entry(entry_idx, scroll_strategy, cx);
 
         if event.click_count() >= 2 {
-            self.open_commit_view(entry_idx, window, cx);
+            // The diff for a freshly selected commit loads asynchronously;
+            // defer opening the first file until it arrives.
+            if self.selected_commit_diff.is_some() {
+                self.open_first_changed_file(window, cx);
+            } else {
+                self.pending_open_first_file = true;
+            }
         }
     }
 
@@ -4055,6 +4116,14 @@ impl Render for GitGraph {
             self.search_state.state = QueryState::Empty;
             self.search(query, cx);
         }
+
+        // A double-click requested the first file before its diff had loaded;
+        // open it now that the diff is available.
+        if self.pending_open_first_file && self.selected_commit_diff.is_some() {
+            self.pending_open_first_file = false;
+            self.open_first_changed_file(window, cx);
+        }
+
         let (commit_count, is_loading) = self.commit_count_and_loading_state(cx);
 
         let error = self.get_repository(cx).and_then(|repo| {
@@ -4406,6 +4475,8 @@ impl Render for GitGraph {
                 this.activate_search_editor_if_focused(window, cx);
             }))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::open_first_changed_file_action))
+            .on_action(cx.listener(Self::close_changed_file_action))
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_next))

@@ -1578,6 +1578,8 @@
     "bindings": {
       "tab": "git_graph::FocusNextTabStop",
       "shift-tab": "git_graph::FocusPreviousTabStop",
+      "right": "git_graph::OpenFirstChangedFile",
+      "left": "git_graph::CloseChangedFile",
     },
   },
   {
