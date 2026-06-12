@@ -1,7 +1,7 @@
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
     commit_context_menu::{CommitContextMenuData, CommitContextMenuSource, commit_context_menu},
-    commit_tooltip::CommitAvatar,
+    commit_tooltip::{CommitAvatar, CommitAvatarAsset},
     commit_view::CommitView,
     git_status_icon,
 };
@@ -18,12 +18,13 @@ use git::{
     status::{FileStatus, StatusCode, TrackedStatus},
 };
 use gpui::{
-    Anchor, AnyElement, App, Bounds, ClickEvent, ClipboardItem, DefiniteLength, DismissEvent,
-    DragMoveEvent, ElementId, Empty, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollHandle, ScrollStrategy,
-    ScrollWheelEvent, SharedString, Subscription, Task, TextStyleRefinement,
-    UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, point, prelude::*,
-    px, uniform_list,
+    Anchor, AnyElement, App, BorderStyle, Bounds, ClickEvent, ClipboardItem, Corners,
+    DefiniteLength, DismissEvent, DragMoveEvent, Edges, ElementId, Empty, Entity, EventEmitter,
+    FocusHandle, Focusable, Hsla, ImgResourceLoader, MouseButton, MouseDownEvent, PathBuilder,
+    Pixels, Point, RenderImage, Resource, ScrollHandle, ScrollStrategy, ScrollWheelEvent,
+    SharedString, Subscription, Task, TextStyleRefinement, UniformListScrollHandle, WeakEntity,
+    Window, actions, anchored, deferred, point, prelude::*, px, quad, size, transparent_black,
+    uniform_list,
 };
 use language::line_diff;
 use markdown::{Markdown, MarkdownElement};
@@ -67,6 +68,7 @@ use workspace::{
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(3.5);
 const COMMIT_CIRCLE_STROKE_WIDTH: Pixels = px(1.5);
+const COMMIT_AVATAR_RADIUS: Pixels = px(9.0);
 const LANE_WIDTH: Pixels = px(16.0);
 const LEFT_PADDING: Pixels = px(12.0);
 const LINE_WIDTH: Pixels = px(1.5);
@@ -1273,6 +1275,44 @@ fn draw_commit_circle(center_x: Pixels, center_y: Pixels, color: Hsla, window: &
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
+}
+
+fn draw_commit_avatar(
+    center_x: Pixels,
+    center_y: Pixels,
+    color: Hsla,
+    image: Arc<RenderImage>,
+    row_height: Pixels,
+    window: &mut Window,
+) {
+    let radius = COMMIT_AVATAR_RADIUS.min(row_height / 2.0 - px(1.0));
+    let bounds = Bounds::centered_at(point(center_x, center_y), size(radius * 2.0, radius * 2.0));
+
+    // The ring and the image share a draw order, so their paint sequence is
+    // not guaranteed; inset the image so it can never cover the ring.
+    let image_radius = radius - COMMIT_CIRCLE_STROKE_WIDTH;
+    let image_bounds = Bounds::centered_at(
+        point(center_x, center_y),
+        size(image_radius * 2.0, image_radius * 2.0),
+    );
+
+    if window
+        .paint_image(image_bounds, Corners::all(image_radius), image, 0, false)
+        .log_err()
+        .is_none()
+    {
+        draw_commit_circle(center_x, center_y, color, window);
+        return;
+    }
+
+    window.paint_quad(quad(
+        bounds,
+        Corners::all(radius),
+        transparent_black(),
+        Edges::all(COMMIT_CIRCLE_STROKE_WIDTH),
+        color,
+        BorderStyle::Solid,
+    ));
 }
 
 fn compute_diff_stats(diff: &CommitDiff) -> (usize, usize) {
@@ -3201,6 +3241,50 @@ impl GitGraph {
             .cloned()
             .collect();
 
+        let remote = self
+            .get_repository(cx)
+            .and_then(|repository| {
+                repository.update(cx, |repository, cx| {
+                    let remote_url = repository.default_remote_url()?;
+                    let provider_registry = GitHostingProviderRegistry::default_global(cx);
+                    let (provider, parsed) = parse_git_remote_url(provider_registry, &remote_url)?;
+                    Some(GitRemote {
+                        host: provider,
+                        owner: parsed.owner.into(),
+                        repo: parsed.repo.into(),
+                    })
+                })
+            })
+            .filter(|remote| remote.host_supports_avatars());
+
+        let avatar_assets: Vec<Option<CommitAvatarAsset>> =
+            match (&remote, self.get_repository(cx)) {
+                (Some(remote), Some(repository)) => repository.update(cx, |repository, cx| {
+                    self.graph_data.commits[viewport_range.clone()]
+                        .iter()
+                        .map(|commit| {
+                            let CommitDataState::Loaded(data) =
+                                repository.fetch_commit_data(commit.data.sha, false, cx)
+                            else {
+                                return None;
+                            };
+                            // A lookup without the author email is cached
+                            // permanently as a miss under (sha, host), so wait
+                            // until the email has loaded.
+                            if data.author_email.is_empty() {
+                                return None;
+                            }
+                            Some(CommitAvatarAsset::new(
+                                remote.clone(),
+                                commit.data.sha.to_string().into(),
+                                Some(data.author_email.clone()),
+                            ))
+                        })
+                        .collect()
+                }),
+                _ => Vec::new(),
+            };
+
         let mut lines: BTreeMap<usize, Vec<_>> = BTreeMap::new();
 
         let hovered_entry_idx = self.hovered_entry_idx;
@@ -3215,7 +3299,7 @@ impl GitGraph {
                 graph_canvas_bounds.set(Some(bounds));
 
                 window.paint_layer(bounds, |window| {
-                    let accent_colors = cx.theme().accents();
+                    let accent_colors = cx.theme().accents().clone();
 
                     let hover_bg = cx.theme().colors().element_hover.opacity(0.6);
                     let selected_bg = if is_focused {
@@ -3250,17 +3334,6 @@ impl GitGraph {
                             };
                             window.paint_quad(gpui::fill(row_bounds, bg_color));
                         }
-                    }
-
-                    for (row_idx, row) in rows.into_iter().enumerate() {
-                        let row_color = accent_colors.color_for_index(row.color_idx as u32);
-                        let row_y_center =
-                            bounds.origin.y + row_idx as f32 * row_height + row_height / 2.0
-                                - vertical_scroll_offset;
-
-                        let commit_x = lane_center_x(bounds, row.lane as f32);
-
-                        draw_commit_circle(commit_x, row_y_center, row_color, window);
                     }
 
                     for line in commit_lines {
@@ -3426,6 +3499,48 @@ impl GitGraph {
                             }
                         }
                     }
+
+                    // A nested layer sorts above the line layers painted
+                    // before it, so avatars cover the line endpoints beneath
+                    // them.
+                    window.paint_layer(bounds, |window| {
+                        for (row_idx, row) in rows.into_iter().enumerate() {
+                            let row_color = accent_colors.color_for_index(row.color_idx as u32);
+                            let row_y_center =
+                                bounds.origin.y + row_idx as f32 * row_height + row_height / 2.0
+                                    - vertical_scroll_offset;
+
+                            let commit_x = lane_center_x(bounds, row.lane as f32);
+
+                            let avatar_image = avatar_assets
+                                .get(row_idx)
+                                .and_then(|asset| asset.as_ref())
+                                .and_then(|asset| {
+                                    let url =
+                                        window.use_asset::<CommitAvatarAsset>(asset, cx)??;
+                                    window
+                                        .use_asset::<ImgResourceLoader>(
+                                            &Resource::Uri(url.into()),
+                                            cx,
+                                        )?
+                                        .ok()
+                                });
+
+                            match avatar_image {
+                                Some(image) => draw_commit_avatar(
+                                    commit_x,
+                                    row_y_center,
+                                    row_color,
+                                    image,
+                                    row_height,
+                                    window,
+                                ),
+                                None => {
+                                    draw_commit_circle(commit_x, row_y_center, row_color, window)
+                                }
+                            }
+                        }
+                    });
                 })
             },
         )
