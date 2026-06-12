@@ -6,7 +6,7 @@ use editor::{
     SplittableEditor, hover_markdown_style, multibuffer_context_lines,
 };
 use futures_lite::future::yield_now;
-use git::repository::{CommitDetails, CommitDiff, RepoPath, is_binary_content};
+use git::repository::{CommitDetails, CommitDiff, CommitFile, RepoPath, is_binary_content};
 use git::status::{FileStatus, StatusCode, TrackedStatus};
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, ParsedGitRemote,
@@ -293,142 +293,27 @@ impl CommitView {
             .next()
             .map(|worktree| worktree.read(cx).id());
 
-        let repository_clone = repository.clone();
+        let repository_handle = repository.downgrade();
 
         cx.spawn_in(window, async move |this, cx| {
+            let editor = this.update(cx, |this, _| this.editor.downgrade())?;
             let mut binary_buffer_ids: HashSet<language::BufferId> = HashSet::default();
             let mut file_statuses: HashMap<language::BufferId, FileStatus> = HashMap::default();
 
             for file in commit_diff.files {
-                let is_created = file.old_text.is_none();
-                let is_deleted = file.new_text.is_none();
-                let raw_new_text = file.new_text.unwrap_or_default();
-                let raw_old_text = file.old_text;
-
-                let is_binary = file.is_binary
-                    || is_binary_content(raw_new_text.as_bytes())
-                    || raw_old_text
-                        .as_ref()
-                        .is_some_and(|text| is_binary_content(text.as_bytes()));
-
-                let new_text = if is_binary {
-                    "(binary file not shown)".to_string()
-                } else {
-                    raw_new_text
-                };
-                let old_text = if is_binary { None } else { raw_old_text };
-                let worktree_id = repository_clone
-                    .update(cx, |repository, cx| {
-                        repository
-                            .repo_path_to_project_path(&file.path, cx)
-                            .map(|path| path.worktree_id)
-                            .or(first_worktree_id)
-                    })
-                    .context("project has no worktrees")?;
-                let short_sha = commit_sha
-                    .get(0..git::SHORT_SHA_LENGTH)
-                    .unwrap_or(&commit_sha);
-                let file_name = file
-                    .path
-                    .file_name()
-                    .map(|name| name.to_string())
-                    .unwrap_or_else(|| file.path.display(PathStyle::local()).to_string());
-                let display_name = format!("{short_sha} - {file_name}");
-
-                let file = Arc::new(GitBlob {
-                    path: file.path.clone(),
-                    is_deleted,
-                    is_binary,
-                    worktree_id,
-                    display_name,
-                }) as Arc<dyn language::File>;
-
-                let buffer = build_buffer(new_text, file, &language_registry, cx).await?;
-                let buffer_id = cx.update(|_, cx| buffer.read(cx).remote_id())?;
-
-                let status_code = if is_created {
-                    StatusCode::Added
-                } else if is_deleted {
-                    StatusCode::Deleted
-                } else {
-                    StatusCode::Modified
-                };
-                file_statuses.insert(
-                    buffer_id,
-                    FileStatus::Tracked(TrackedStatus {
-                        index_status: status_code,
-                        worktree_status: StatusCode::Unmodified,
-                    }),
-                );
-
+                let (buffer_id, file_status, is_binary) = add_commit_file_to_diff_editor(
+                    &editor,
+                    &repository_handle,
+                    file,
+                    &commit_sha,
+                    first_worktree_id,
+                    &language_registry,
+                    cx,
+                )
+                .await?;
+                file_statuses.insert(buffer_id, file_status);
                 if is_binary {
                     binary_buffer_ids.insert(buffer_id);
-                }
-
-                let buffer_diff = if is_binary {
-                    cx.update(|_, cx| {
-                        let snapshot = buffer.read(cx).snapshot();
-                        cx.new(|cx| {
-                            BufferDiff::new_unchanged(
-                                &snapshot,
-                                snapshot.language().cloned(),
-                                Some(language_registry.clone()),
-                                cx,
-                            )
-                        })
-                    })?
-                } else {
-                    build_buffer_diff(old_text, &buffer, &language_registry, cx).await?
-                };
-
-                let (excerpt_ranges, path) = cx.update(|_, cx| {
-                    let snapshot = buffer.read(cx).snapshot();
-                    let path = PathKey::with_sort_prefix(
-                        FILE_NAMESPACE_SORT_PREFIX,
-                        snapshot.file().unwrap().path().clone(),
-                    );
-                    let ranges = if is_binary {
-                        vec![language::Point::zero()..snapshot.max_point()]
-                    } else {
-                        let diff_snapshot = buffer_diff.read(cx).snapshot(cx);
-                        let mut hunks = diff_snapshot.hunks(&snapshot).peekable();
-                        if hunks.peek().is_none() {
-                            vec![language::Point::zero()..snapshot.max_point()]
-                        } else {
-                            hunks
-                                .map(|hunk| hunk.buffer_range.to_point(&snapshot))
-                                .collect::<Vec<_>>()
-                        }
-                    };
-                    (ranges, path)
-                })?;
-
-                // Batch the insertion of excerpts and yield between batches, to avoid blocking the main thread when a single file has many hunks.
-                const EXCERPT_BATCH_SIZE: usize = 10;
-                let total = excerpt_ranges.len();
-                let mut batch_end = 0;
-                while batch_end < total {
-                    let is_first_batch = batch_end == 0;
-                    batch_end = (batch_end + EXCERPT_BATCH_SIZE).min(total);
-                    let ranges = excerpt_ranges[..batch_end].to_vec();
-                    this.update_in(cx, |this, window, cx| {
-                        this.editor.update(cx, |editor, cx| {
-                            editor.update_excerpts_for_path(
-                                path.clone(),
-                                buffer.clone(),
-                                ranges,
-                                multibuffer_context_lines(cx),
-                                buffer_diff.clone(),
-                                cx,
-                            );
-                            if is_first_batch && editor.diff_view_style() == DiffViewStyle::Split {
-                                editor.split(window, cx);
-                            }
-                        });
-                    })?;
-                    if batch_end < total {
-                        yield_now().await;
-                    }
                 }
             }
 
@@ -954,6 +839,146 @@ impl language::File for GitBlob {
     fn can_open(&self) -> bool {
         !self.is_binary
     }
+}
+
+/// Builds the buffer, diff, and excerpts for a single commit file and inserts
+/// them into `editor`'s multibuffer. Returns the buffer id, its file status,
+/// and whether the file is binary, so callers reviewing multiple files can
+/// track per-buffer state.
+pub(crate) async fn add_commit_file_to_diff_editor(
+    editor: &WeakEntity<SplittableEditor>,
+    repository: &WeakEntity<Repository>,
+    file: CommitFile,
+    commit_sha: &str,
+    first_worktree_id: Option<WorktreeId>,
+    language_registry: &Arc<LanguageRegistry>,
+    cx: &mut AsyncWindowContext,
+) -> Result<(language::BufferId, FileStatus, bool)> {
+    let is_created = file.old_text.is_none();
+    let is_deleted = file.new_text.is_none();
+    let raw_new_text = file.new_text.unwrap_or_default();
+    let raw_old_text = file.old_text;
+
+    let is_binary = file.is_binary
+        || is_binary_content(raw_new_text.as_bytes())
+        || raw_old_text
+            .as_ref()
+            .is_some_and(|text| is_binary_content(text.as_bytes()));
+
+    let new_text = if is_binary {
+        "(binary file not shown)".to_string()
+    } else {
+        raw_new_text
+    };
+    let old_text = if is_binary { None } else { raw_old_text };
+    let worktree_id = repository
+        .update(cx, |repository, cx| {
+            repository
+                .repo_path_to_project_path(&file.path, cx)
+                .map(|path| path.worktree_id)
+                .or(first_worktree_id)
+        })
+        .ok()
+        .flatten()
+        .context("project has no worktrees")?;
+    let short_sha = commit_sha
+        .get(0..git::SHORT_SHA_LENGTH)
+        .unwrap_or(commit_sha);
+    let file_name = file
+        .path
+        .file_name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| file.path.display(PathStyle::local()).to_string());
+    let display_name = format!("{short_sha} - {file_name}");
+
+    let blob = Arc::new(GitBlob {
+        path: file.path.clone(),
+        is_deleted,
+        is_binary,
+        worktree_id,
+        display_name,
+    }) as Arc<dyn language::File>;
+
+    let buffer = build_buffer(new_text, blob, language_registry, cx).await?;
+    let buffer_id = cx.update(|_, cx| buffer.read(cx).remote_id())?;
+
+    let status_code = if is_created {
+        StatusCode::Added
+    } else if is_deleted {
+        StatusCode::Deleted
+    } else {
+        StatusCode::Modified
+    };
+    let file_status = FileStatus::Tracked(TrackedStatus {
+        index_status: status_code,
+        worktree_status: StatusCode::Unmodified,
+    });
+
+    let buffer_diff = if is_binary {
+        cx.update(|_, cx| {
+            let snapshot = buffer.read(cx).snapshot();
+            cx.new(|cx| {
+                BufferDiff::new_unchanged(
+                    &snapshot,
+                    snapshot.language().cloned(),
+                    Some(language_registry.clone()),
+                    cx,
+                )
+            })
+        })?
+    } else {
+        build_buffer_diff(old_text, &buffer, language_registry, cx).await?
+    };
+
+    let (excerpt_ranges, path) = cx.update(|_, cx| {
+        let snapshot = buffer.read(cx).snapshot();
+        let path = PathKey::with_sort_prefix(
+            FILE_NAMESPACE_SORT_PREFIX,
+            snapshot.file().unwrap().path().clone(),
+        );
+        let ranges = if is_binary {
+            vec![language::Point::zero()..snapshot.max_point()]
+        } else {
+            let diff_snapshot = buffer_diff.read(cx).snapshot(cx);
+            let mut hunks = diff_snapshot.hunks(&snapshot).peekable();
+            if hunks.peek().is_none() {
+                vec![language::Point::zero()..snapshot.max_point()]
+            } else {
+                hunks
+                    .map(|hunk| hunk.buffer_range.to_point(&snapshot))
+                    .collect::<Vec<_>>()
+            }
+        };
+        (ranges, path)
+    })?;
+
+    // Batch the insertion of excerpts and yield between batches, to avoid blocking the main thread when a single file has many hunks.
+    const EXCERPT_BATCH_SIZE: usize = 10;
+    let total = excerpt_ranges.len();
+    let mut batch_end = 0;
+    while batch_end < total {
+        let is_first_batch = batch_end == 0;
+        batch_end = (batch_end + EXCERPT_BATCH_SIZE).min(total);
+        let ranges = excerpt_ranges[..batch_end].to_vec();
+        editor.update_in(cx, |editor, window, cx| {
+            editor.update_excerpts_for_path(
+                path.clone(),
+                buffer.clone(),
+                ranges,
+                multibuffer_context_lines(cx),
+                buffer_diff.clone(),
+                cx,
+            );
+            if is_first_batch && editor.diff_view_style() == DiffViewStyle::Split {
+                editor.split(window, cx);
+            }
+        })?;
+        if batch_end < total {
+            yield_now().await;
+        }
+    }
+
+    Ok((buffer_id, file_status, is_binary))
 }
 
 async fn build_buffer(

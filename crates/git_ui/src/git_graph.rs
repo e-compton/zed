@@ -2,11 +2,14 @@ pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitVie
 use crate::{
     commit_context_menu::{CommitContextMenuData, CommitContextMenuSource, commit_context_menu},
     commit_tooltip::{CommitAvatar, CommitAvatarAsset},
-    commit_view::CommitView,
+    commit_view::{CommitView, add_commit_file_to_diff_editor},
     git_status_icon,
 };
 use collections::{BTreeMap, HashMap, IndexSet};
-use editor::Editor;
+use editor::{
+    Editor, EditorSettings, MultiBuffer, RestoreOnlyDiffHunkDelegate, SplittableEditor,
+    ToggleSplitDiff,
+};
 use file_icons::FileIcons;
 use git::{
     BuildCommitPermalinkParams, GitHostingProviderRegistry, GitRemote, Oid, ParsedGitRemote,
@@ -26,9 +29,9 @@ use gpui::{
     Window, actions, anchored, deferred, point, prelude::*, px, quad, size, transparent_black,
     uniform_list,
 };
-use language::line_diff;
+use language::{Capability, line_diff};
 use markdown::{Markdown, MarkdownElement};
-use menu::{SelectFirst, SelectLast, SelectNext, SelectPrevious};
+use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use picker::{Picker, PickerDelegate};
 use project::{
     ProjectPath,
@@ -60,6 +63,7 @@ use ui::{
     prelude::*, redistribute_hidden_fractions, redistribute_hidden_widths,
     render_redistributable_columns_resize_handles, render_table_header, table_row::TableRow,
 };
+use settings::{DiffViewStyle, Settings};
 use util::{ResultExt, debug_panic};
 use workspace::{
     ModalView, Workspace,
@@ -250,33 +254,13 @@ impl ChangedFileEntry {
         }
     }
 
-    fn open_in_commit_view(
-        &self,
-        commit_sha: &SharedString,
-        repository: &WeakEntity<Repository>,
-        workspace: &WeakEntity<Workspace>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        CommitView::open(
-            commit_sha.to_string(),
-            repository.clone(),
-            workspace.clone(),
-            None,
-            Some(self.repo_path.clone()),
-            window,
-            cx,
-        );
-    }
-
     fn render(
         &self,
         ix: usize,
         depth: usize,
         directory_label: Option<SharedString>,
-        commit_sha: SharedString,
-        repository: WeakEntity<Repository>,
-        workspace: WeakEntity<Workspace>,
+        is_selected: bool,
+        git_graph: WeakEntity<GitGraph>,
         _cx: &App,
     ) -> AnyElement {
         let file_name = self.file_name.clone();
@@ -286,6 +270,7 @@ impl ChangedFileEntry {
             .spacing(ListItemSpacing::Sparse)
             .indent_level(depth)
             .indent_step_size(px(TREE_INDENT))
+            .toggle_state(is_selected)
             .start_slot(git_status_icon(self.status))
             .child(
                 Label::new(file_name.clone())
@@ -309,9 +294,13 @@ impl ChangedFileEntry {
                 move |_, cx| Tooltip::with_meta("View Changes", None, meta.clone(), cx)
             })
             .on_click({
-                let entry = self.clone();
+                let repo_path = self.repo_path.clone();
                 move |_, window, cx| {
-                    entry.open_in_commit_view(&commit_sha, &repository, &workspace, window, cx);
+                    git_graph
+                        .update(cx, |this, cx| {
+                            this.select_file(repo_path.clone(), window, cx);
+                        })
+                        .ok();
                 }
             })
             .into_any_element()
@@ -1372,6 +1361,9 @@ pub struct GitGraph {
     changed_files_view_mode: ChangedFilesViewMode,
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
+    selected_file: Option<RepoPath>,
+    file_diff_editor: Option<Entity<SplittableEditor>>,
+    _file_diff_task: Option<Task<()>>,
 }
 
 impl GitGraph {
@@ -1389,6 +1381,9 @@ impl GitGraph {
         self.selected_commit_diff_stats = None;
         self.changed_files_expanded_dirs.clear();
         self._commit_diff_task = None;
+        self.selected_file = None;
+        self.file_diff_editor = None;
+        self._file_diff_task = None;
         self.graph_data.clear();
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
@@ -1631,6 +1626,9 @@ impl GitGraph {
             changed_files_view_mode: ChangedFilesViewMode::default(),
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
+            selected_file: None,
+            file_diff_editor: None,
+            _file_diff_task: None,
         };
 
         this.fetch_initial_graph_data(cx);
@@ -1976,7 +1974,13 @@ impl GitGraph {
             .collect()
     }
 
-    fn select_first(&mut self, _: &SelectFirst, _window: &mut Window, cx: &mut Context<Self>) {
+    fn select_first(&mut self, _: &SelectFirst, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file.is_some() {
+            if let Some(path) = self.ordered_changed_file_paths().first().cloned() {
+                self.select_file(path, window, cx);
+            }
+            return;
+        }
         self.select_entry(0, ScrollStrategy::Nearest, cx);
     }
 
@@ -1993,6 +1997,10 @@ impl GitGraph {
     }
 
     fn select_prev(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file.is_some() {
+            self.select_adjacent_file(-1, window, cx);
+            return;
+        }
         if let Some(selected_entry_idx) = &self.selected_entry_idx {
             self.select_entry(
                 selected_entry_idx.saturating_sub(1),
@@ -2005,6 +2013,10 @@ impl GitGraph {
     }
 
     fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file.is_some() {
+            self.select_adjacent_file(1, window, cx);
+            return;
+        }
         if let Some(selected_entry_idx) = &self.selected_entry_idx {
             self.select_entry(
                 selected_entry_idx
@@ -2018,7 +2030,13 @@ impl GitGraph {
         }
     }
 
-    fn select_last(&mut self, _: &SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
+    fn select_last(&mut self, _: &SelectLast, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file.is_some() {
+            if let Some(path) = self.ordered_changed_file_paths().last().cloned() {
+                self.select_file(path, window, cx);
+            }
+            return;
+        }
         self.select_entry(
             self.graph_data.commits.len().saturating_sub(1),
             ScrollStrategy::Nearest,
@@ -2026,7 +2044,41 @@ impl GitGraph {
         );
     }
 
+    /// Files visible in the changed-files list, in the order they are shown.
+    /// Used to drive arrow-key navigation while a file's diff is open.
+    fn ordered_changed_file_paths(&self) -> Vec<RepoPath> {
+        let Some(diff) = self.selected_commit_diff.as_ref() else {
+            return Vec::new();
+        };
+        let mut files = diff.files.iter().collect::<Vec<_>>();
+        if !self.changed_files_view_mode.is_tree() {
+            files.sort_by_key(|file| file.status());
+        }
+        files.into_iter().map(|file| file.path.clone()).collect()
+    }
+
+    fn select_adjacent_file(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.ordered_changed_file_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let current = self
+            .selected_file
+            .as_ref()
+            .and_then(|path| paths.iter().position(|candidate| candidate == path));
+        let next_idx = match current {
+            Some(idx) => (idx as isize + delta).clamp(0, paths.len() as isize - 1) as usize,
+            None => 0,
+        };
+        if let Some(path) = paths.get(next_idx).cloned() {
+            self.select_file(path, window, cx);
+        }
+    }
+
     fn scroll_up(&mut self, _: &ScrollUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file.is_some() {
+            return;
+        }
         let step = (self.visible_row_count(window, cx) / 2).max(1);
         let target_idx = self.selected_entry_idx.unwrap_or(0).saturating_sub(step);
 
@@ -2034,6 +2086,9 @@ impl GitGraph {
     }
 
     fn scroll_down(&mut self, _: &ScrollDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file.is_some() {
+            return;
+        }
         let Some(last_entry_idx) = self.graph_data.commits.len().checked_sub(1) else {
             return;
         };
@@ -2050,6 +2105,109 @@ impl GitGraph {
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         self.open_selected_commit_view(window, cx);
+    }
+
+    /// Opens the diff for a single changed file in place of the graph. The
+    /// commit metadata stays visible in the details panel, so this view shows
+    /// only the file's diff plus a split/unified toggle and a close button.
+    fn select_file(&mut self, repo_path: RepoPath, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self
+            .selected_commit_diff
+            .as_ref()
+            .and_then(|diff| diff.files.iter().find(|file| file.path == repo_path))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(commit_sha) = self
+            .selected_entry_idx
+            .and_then(|idx| self.graph_data.commits.get(idx))
+            .map(|commit| commit.data.sha.to_string())
+        else {
+            return;
+        };
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let project = workspace.read(cx).project().clone();
+        let language_registry = project.read(cx).languages().clone();
+        let first_worktree_id = project
+            .read(cx)
+            .worktrees(cx)
+            .next()
+            .map(|worktree| worktree.read(cx).id());
+
+        let multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+            multibuffer.set_all_diff_hunks_expanded(cx);
+            multibuffer
+        });
+        let editor = cx.new(|cx| {
+            let editor = SplittableEditor::new(
+                EditorSettings::get_global(cx).diff_view_style,
+                multibuffer,
+                project,
+                workspace,
+                window,
+                cx,
+            );
+            editor.set_diff_hunk_delegate(Some(Arc::new(RestoreOnlyDiffHunkDelegate)), cx);
+            editor
+        });
+
+        self.selected_file = Some(repo_path);
+        self.file_diff_editor = Some(editor.clone());
+        self.focus_handle.clone().focus(window, cx);
+
+        let editor_handle = editor.downgrade();
+        let repository_handle = repository.downgrade();
+        self._file_diff_task = Some(cx.spawn_in(window, async move |_this, cx| {
+            add_commit_file_to_diff_editor(
+                &editor_handle,
+                &repository_handle,
+                file,
+                &commit_sha,
+                first_worktree_id,
+                &language_registry,
+                cx,
+            )
+            .await
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn close_file_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_file = None;
+        self.file_diff_editor = None;
+        self._file_diff_task = None;
+        self.focus_handle.clone().focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file.is_some() {
+            self.close_file_diff(window, cx);
+        }
+    }
+
+    fn set_file_diff_view_style(
+        &mut self,
+        style: DiffViewStyle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.file_diff_editor.clone() {
+            editor.update(cx, |editor, cx| {
+                if editor.diff_view_style() != style {
+                    editor.toggle_split(&ToggleSplitDiff, window, cx);
+                }
+            });
+            cx.notify();
+        }
     }
 
     fn toggle_changed_files_view(
@@ -2188,6 +2346,9 @@ impl GitGraph {
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
         self.changed_files_expanded_dirs.clear();
+        self.selected_file = None;
+        self.file_diff_editor = None;
+        self._file_diff_task = None;
         self.changed_files_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
         self.table_interaction_state.update(cx, |state, cx| {
@@ -3099,12 +3260,9 @@ impl GitGraph {
                                 } else {
                                     flat_entries.len()
                                 };
-                                let commit_sha = full_sha.clone();
-                                let repository = repository.downgrade();
-                                let workspace = self.workspace.clone();
                                 let git_graph = cx.weak_entity();
                                 let indent_tree_entries = tree_entries.clone();
-
+                                let selected_file = self.selected_file.clone();
                                 uniform_list(
                                     "changed-files-list",
                                     entry_count,
@@ -3117,13 +3275,15 @@ impl GitGraph {
                                                             entry.render(ix, git_graph.clone(), cx)
                                                         }
                                                         ChangedFileTreeEntry::File(entry) => {
+                                                            let is_selected = selected_file
+                                                                .as_ref()
+                                                                == Some(&entry.entry.repo_path);
                                                             entry.entry.render(
                                                                 ix,
                                                                 entry.depth,
                                                                 None,
-                                                                commit_sha.clone(),
-                                                                repository.clone(),
-                                                                workspace.clone(),
+                                                                is_selected,
+                                                                git_graph.clone(),
                                                                 cx,
                                                             )
                                                         }
@@ -3133,13 +3293,14 @@ impl GitGraph {
                                                         .dir_path
                                                         .is_empty())
                                                     .then(|| flat_entries[ix].dir_path.clone());
+                                                    let is_selected = selected_file.as_ref()
+                                                        == Some(&flat_entries[ix].repo_path);
                                                     flat_entries[ix].render(
                                                         ix,
                                                         0,
                                                         directory_label,
-                                                        commit_sha.clone(),
-                                                        repository.clone(),
-                                                        workspace.clone(),
+                                                        is_selected,
+                                                        git_graph.clone(),
                                                         cx,
                                                     )
                                                 }
@@ -3724,6 +3885,82 @@ impl GitGraph {
         }
     }
 
+    fn render_file_diff(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = self.file_diff_editor.clone() else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.render_loading_spinner(cx))
+                .into_any_element();
+        };
+
+        let file_name = self
+            .selected_file
+            .as_ref()
+            .and_then(|path| path.file_name().map(|name| name.to_string()))
+            .unwrap_or_default();
+
+        let diff_view_style = editor.read(cx).diff_view_style();
+        let is_split = diff_view_style == DiffViewStyle::Split;
+        let split_icon = if is_split && !editor.read(cx).is_split() {
+            IconName::DiffSplitAuto
+        } else {
+            IconName::DiffSplit
+        };
+
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .h_8()
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border)
+                    .child(
+                        Label::new(file_name)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        IconButton::new("file-diff-unified", IconName::DiffUnified)
+                            .icon_size(IconSize::Small)
+                            .toggle_state(diff_view_style == DiffViewStyle::Unified)
+                            .tooltip(Tooltip::text("Unified"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_file_diff_view_style(DiffViewStyle::Unified, window, cx);
+                            })),
+                    )
+                    .child(
+                        IconButton::new("file-diff-split", split_icon)
+                            .icon_size(IconSize::Small)
+                            .toggle_state(is_split)
+                            .tooltip(Tooltip::text("Split"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_file_diff_view_style(DiffViewStyle::Split, window, cx);
+                            })),
+                    )
+                    .child(Divider::vertical())
+                    .child(
+                        IconButton::new("file-diff-close", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Close"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_file_diff(window, cx);
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(editor))
+            .into_any_element()
+    }
+
     fn render_commit_view_resize_handle(
         &self,
         _window: &mut Window,
@@ -3885,10 +4122,7 @@ impl Render for GitGraph {
             let table_collapsed = table_fraction <= f32::EPSILON;
             let graph_content_width = self.graph_canvas_content_width();
 
-            h_flex()
-                .size_full()
-                .child(
-                    v_flex()
+            let graph_pane = div()
                         .flex_1()
                         .min_w_0()
                         .size_full()
@@ -4124,8 +4358,21 @@ impl Render for GitGraph {
                                 self.column_widths.clone(),
                                 Some(self.column_visibility.clone()),
                             )
-                        }),
-                )
+                        });
+
+            let left_pane = if self.selected_file.is_some() {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .size_full()
+                    .child(self.render_file_diff(window, cx))
+            } else {
+                graph_pane
+            };
+
+            h_flex()
+                .size_full()
+                .child(left_pane)
                 .on_drag_move::<DraggedSplitHandle>(cx.listener(|this, event, window, cx| {
                     this.commit_details_split_state.update(cx, |state, cx| {
                         state.on_drag_move(event, window, cx);
@@ -4158,6 +4405,7 @@ impl Render for GitGraph {
                     .update(cx, |editor, cx| editor.focus_handle(cx).focus(window, cx));
                 this.activate_search_editor_if_focused(window, cx);
             }))
+            .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_next))
