@@ -16,7 +16,7 @@ use git::{
     parse_git_remote_url,
     repository::{
         CommitDiff, CommitFile, InitialGraphCommitData, LogOrder, LogSource, RepoPath,
-        SearchCommitArgs,
+        SearchCommitArgs, is_binary_content,
     },
     status::{FileStatus, StatusCode, TrackedStatus},
 };
@@ -801,7 +801,7 @@ enum AllCommitCount {
     FullyLoaded(usize),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum CurveKind {
     Merge,
     Checkout,
@@ -831,7 +831,42 @@ struct CommitLine {
     segments: SmallVec<[CommitLineSegment; 1]>,
 }
 
+impl CommitLineSegment {
+    fn shifted(&self, offset: usize) -> CommitLineSegment {
+        match self {
+            CommitLineSegment::Straight { to_row } => CommitLineSegment::Straight {
+                to_row: to_row + offset,
+            },
+            CommitLineSegment::Curve {
+                to_column,
+                on_row,
+                curve_kind,
+            } => CommitLineSegment::Curve {
+                to_column: *to_column,
+                on_row: on_row + offset,
+                curve_kind: *curve_kind,
+            },
+        }
+    }
+}
+
 impl CommitLine {
+    /// Returns a copy with all row positions shifted down by `offset` display
+    /// rows, used to make room for the synthetic uncommitted row at the top
+    /// while leaving the column (lane) positions untouched.
+    fn shifted(&self, offset: usize) -> CommitLine {
+        CommitLine {
+            #[cfg(test)]
+            child: self.child,
+            #[cfg(test)]
+            parent: self.parent,
+            child_column: self.child_column,
+            full_interval: (self.full_interval.start + offset)..(self.full_interval.end + offset),
+            color_idx: self.color_idx,
+            segments: self.segments.iter().map(|s| s.shifted(offset)).collect(),
+        }
+    }
+
     fn get_first_visible_segment_idx(&self, first_visible_row: usize) -> Option<(usize, usize)> {
         if first_visible_row > self.full_interval.end {
             return None;
@@ -1308,6 +1343,35 @@ fn draw_commit_avatar(
     ));
 }
 
+/// Strokes a dashed circle outline with a transparent interior, used for the
+/// uncommitted "work in progress" node.
+fn draw_dashed_circle(
+    center_x: Pixels,
+    center_y: Pixels,
+    radius: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) {
+    // Built as a polyline rather than arcs, because dashing a curved path can
+    // produce non-finite points in the tessellator.
+    const SEGMENTS: usize = 48;
+    let mut builder =
+        PathBuilder::stroke(COMMIT_CIRCLE_STROKE_WIDTH).dash_array(&[px(2.0), px(2.0)]);
+    let (cx_x, cx_y, r) = (f32::from(center_x), f32::from(center_y), f32::from(radius));
+    for segment in 0..=SEGMENTS {
+        let theta = (segment as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        let p = point(px(cx_x + r * theta.cos()), px(cx_y + r * theta.sin()));
+        if segment == 0 {
+            builder.move_to(p);
+        } else {
+            builder.line_to(p);
+        }
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
 fn compute_diff_stats(diff: &CommitDiff) -> (usize, usize) {
     diff.files.iter().fold((0, 0), |(added, removed), file| {
         let old_text = file.old_text.as_deref().unwrap_or("");
@@ -1369,6 +1433,13 @@ pub struct GitGraph {
     file_diff_editor: Option<Entity<SplittableEditor>>,
     _file_diff_task: Option<Task<()>>,
     pending_open_first_file: bool,
+    /// When true, the synthetic "uncommitted changes" row is selected. Mutually
+    /// exclusive with `selected_entry_idx`.
+    uncommitted_selected: bool,
+    /// Whether the current selection was made by the user (vs. the default
+    /// selection). A late status scan may replace an auto selection with the
+    /// uncommitted row, but never overrides an explicit one.
+    user_selected: bool,
 }
 
 impl GitGraph {
@@ -1381,6 +1452,8 @@ impl GitGraph {
                 .and_then(|idx| self.graph_data.commits.get(idx))
                 .map(|commit| commit.data.sha);
         }
+        self.uncommitted_selected = false;
+        self.user_selected = false;
         self.selected_entry_idx = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
@@ -1627,6 +1700,8 @@ impl GitGraph {
             log_order,
             commit_details_split_state: cx.new(|_cx| SplitState::new()),
             repo_id,
+            uncommitted_selected: false,
+            user_selected: false,
             changed_files_scroll_handle: UniformListScrollHandle::new(),
             changed_files_view_mode: ChangedFilesViewMode::default(),
             changed_files_expanded_dirs: HashMap::default(),
@@ -1638,6 +1713,10 @@ impl GitGraph {
         };
 
         this.fetch_initial_graph_data(cx);
+        // The commits and working-tree status may already be cached when the
+        // graph opens, in which case no load event fires to drive the default
+        // selection, so claim it here too.
+        this.select_default_if_unselected(cx);
         this
     }
 
@@ -1663,7 +1742,7 @@ impl GitGraph {
                         {
                             self.select_entry(pending_sha_index, ScrollStrategy::Nearest, cx);
                         }
-                        self.select_newest_if_unselected(cx);
+                        self.select_default_if_unselected(cx);
                         let count = match self.graph_data.max_commit_count {
                             AllCommitCount::FullyLoaded(count) | AllCommitCount::Loading(count) => {
                                 count
@@ -1709,7 +1788,7 @@ impl GitGraph {
                             self.select_entry(pending_selection_index, ScrollStrategy::Nearest, cx);
                             self.pending_select_sha.take();
                         }
-                        self.select_newest_if_unselected(cx);
+                        self.select_default_if_unselected(cx);
 
                         cx.notify();
                     }
@@ -1728,6 +1807,33 @@ impl GitGraph {
                 if repository.read(cx).scan_id > 2 {
                     self.invalidate_state(cx);
                 }
+            }
+            RepositoryEvent::StatusesChanged => {
+                if self.uncommitted_selected {
+                    if self.has_uncommitted_changes(cx) {
+                        // Refresh the file list against the new working tree;
+                        // the open inline diff keeps its snapshot until the
+                        // file is re-selected.
+                        self.reload_uncommitted_diff(cx);
+                    } else {
+                        // The working tree is clean now; fall back to a commit.
+                        self.uncommitted_selected = false;
+                        self.selected_file = None;
+                        self.file_diff_editor = None;
+                        self._file_diff_task = None;
+                        self.select_default_if_unselected(cx);
+                    }
+                } else if !self.user_selected {
+                    // Either nothing is selected yet, or the default picked a
+                    // commit before status was known. Now that the working tree
+                    // is scanned, re-pick the default (which prefers the
+                    // uncommitted row when the tree is dirty). An explicit
+                    // selection is left untouched.
+                    self.selected_entry_idx = None;
+                    self.select_default_if_unselected(cx);
+                }
+                // Recompute the uncommitted row's visibility on the next frame.
+                cx.notify();
             }
             RepositoryEvent::GraphEvent(_, _) => {}
             _ => {}
@@ -1843,14 +1949,19 @@ impl GitGraph {
         });
 
         let row_height = Self::row_height(window, cx);
+        // The list shows the uncommitted row at display 0 (when present), with
+        // commit `i` at display row `i + offset`.
+        let offset = self.uncommitted_row_offset(cx);
 
         // We fetch data outside the visible viewport to avoid loading entries when
         // users scroll through the git graph
         if let Some(repository) = repository.as_ref() {
             const FETCH_RANGE: usize = 100;
+            let commit_start = range.start.saturating_sub(offset);
+            let commit_end = range.end.saturating_sub(offset);
             repository.update(cx, |repository, cx| {
-                self.graph_data.commits[range.start.saturating_sub(FETCH_RANGE)
-                    ..(range.end + FETCH_RANGE)
+                self.graph_data.commits[commit_start.saturating_sub(FETCH_RANGE)
+                    ..(commit_end + FETCH_RANGE)
                         .min(self.graph_data.commits.len().saturating_sub(1))]
                     .iter()
                     .for_each(|commit| {
@@ -1861,8 +1972,32 @@ impl GitGraph {
 
         range
             .map(|idx| {
-                let Some((commit, repository)) =
-                    self.graph_data.commits.get(idx).zip(repository.as_ref())
+                if idx < offset {
+                    // The uncommitted row: a description-column cell, with the
+                    // remaining columns empty.
+                    return vec![
+                        div()
+                            .h(row_height)
+                            .px_1p5()
+                            .flex()
+                            .items_center()
+                            .child(
+                                Label::new("Uncommitted Changes")
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            )
+                            .into_any_element(),
+                        div().h(row_height).into_any_element(),
+                        div().h(row_height).into_any_element(),
+                        div().h(row_height).into_any_element(),
+                    ];
+                }
+                let commit_idx = idx - offset;
+                let Some((commit, repository)) = self
+                    .graph_data
+                    .commits
+                    .get(commit_idx)
+                    .zip(repository.as_ref())
                 else {
                     return vec![
                         div().h(row_height).into_any_element(),
@@ -1899,7 +2034,7 @@ impl GitGraph {
                     .copied()
                     .unwrap_or_else(|| accent_colors.0.first().copied().unwrap_or_default());
 
-                let is_selected = self.selected_entry_idx == Some(idx);
+                let is_selected = self.selected_entry_idx == Some(commit_idx);
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
                 let column_label = |label: SharedString| {
                     Label::new(label)
@@ -1948,7 +2083,10 @@ impl GitGraph {
 
                 vec![
                     div()
-                        .id(ElementId::NamedInteger("commit-subject".into(), idx as u64))
+                        .id(ElementId::NamedInteger(
+                            "commit-subject".into(),
+                            commit_idx as u64,
+                        ))
                         .overflow_hidden()
                         .child(
                             h_flex()
@@ -1963,7 +2101,7 @@ impl GitGraph {
                                                 name,
                                                 accent_color,
                                                 is_head,
-                                                idx,
+                                                commit_idx,
                                                 cx,
                                             )
                                         },
@@ -1990,16 +2128,37 @@ impl GitGraph {
         self.select_entry(0, ScrollStrategy::Nearest, cx);
     }
 
-    /// The details panel is always visible, so default to the newest commit
-    /// when nothing else has claimed the selection. A pending sha selection
-    /// is still resolving and wins once it loads.
-    fn select_newest_if_unselected(&mut self, cx: &mut Context<Self>) {
-        if self.selected_entry_idx.is_none()
-            && self.pending_select_sha.is_none()
-            && !self.graph_data.commits.is_empty()
+    /// Whether the working-tree status has been scanned at least once. Until
+    /// then we can't tell if the tree is dirty, so the default selection waits
+    /// rather than picking a commit it would have to jump away from.
+    fn status_ready(&self, cx: &App) -> bool {
+        self.get_repository(cx)
+            .is_some_and(|repository| repository.read(cx).scan_id > 0)
+    }
+
+    /// The details panel is always visible, so claim a default selection when
+    /// nothing else has. Order: a pending sha (open-at-commit) wins once it
+    /// resolves; otherwise the uncommitted row if the working tree is dirty;
+    /// otherwise the newest commit. Deferred until status is known so we never
+    /// flash a commit selection before discovering the tree is dirty.
+    fn select_default_if_unselected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_entry_idx.is_some()
+            || self.uncommitted_selected
+            || self.pending_select_sha.is_some()
+            || !self.status_ready(cx)
         {
-            self.select_entry(0, ScrollStrategy::Nearest, cx);
+            return;
         }
+        if self.has_uncommitted_changes(cx) {
+            self.select_uncommitted(cx);
+        } else if !self.graph_data.commits.is_empty() {
+            self.select_entry(0, ScrollStrategy::Nearest, cx);
+        } else {
+            return;
+        }
+        // This was the default, not an explicit choice, so a later status scan
+        // may still replace it (e.g. with the uncommitted row).
+        self.user_selected = false;
     }
 
     fn select_prev(&mut self, _: &SelectPrevious, window: &mut Window, cx: &mut Context<Self>) {
@@ -2007,12 +2166,19 @@ impl GitGraph {
             self.select_adjacent_file(-1, window, cx);
             return;
         }
-        if let Some(selected_entry_idx) = &self.selected_entry_idx {
-            self.select_entry(
-                selected_entry_idx.saturating_sub(1),
-                ScrollStrategy::Nearest,
-                cx,
-            );
+        if self.uncommitted_selected {
+            return;
+        }
+        if let Some(&selected_entry_idx) = self.selected_entry_idx.as_ref() {
+            if selected_entry_idx == 0 && self.has_uncommitted_changes(cx) {
+                self.select_uncommitted(cx);
+            } else {
+                self.select_entry(
+                    selected_entry_idx.saturating_sub(1),
+                    ScrollStrategy::Nearest,
+                    cx,
+                );
+            }
         } else {
             self.select_first(&SelectFirst, window, cx);
         }
@@ -2021,6 +2187,12 @@ impl GitGraph {
     fn select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_file.is_some() {
             self.select_adjacent_file(1, window, cx);
+            return;
+        }
+        if self.uncommitted_selected {
+            if !self.graph_data.commits.is_empty() {
+                self.select_entry(0, ScrollStrategy::Nearest, cx);
+            }
             return;
         }
         if let Some(selected_entry_idx) = &self.selected_entry_idx {
@@ -2146,11 +2318,15 @@ impl GitGraph {
         else {
             return;
         };
-        let Some(commit_sha) = self
+        let commit_sha = if self.uncommitted_selected {
+            "0000000".to_string()
+        } else if let Some(sha) = self
             .selected_entry_idx
             .and_then(|idx| self.graph_data.commits.get(idx))
             .map(|commit| commit.data.sha.to_string())
-        else {
+        {
+            sha
+        } else {
             return;
         };
         let Some(repository) = self.get_repository(cx) else {
@@ -2160,6 +2336,7 @@ impl GitGraph {
             return;
         };
         let project = workspace.read(cx).project().clone();
+        let project_handle = project.downgrade();
         let language_registry = project.read(cx).languages().clone();
         let first_worktree_id = project
             .read(cx)
@@ -2185,13 +2362,70 @@ impl GitGraph {
             editor
         });
 
-        self.selected_file = Some(repo_path);
+        self.selected_file = Some(repo_path.clone());
         self.file_diff_editor = Some(editor.clone());
         self.focus_handle.clone().focus(window, cx);
 
+        // For the uncommitted row the stored `file` is a placeholder whose text
+        // only encodes the status; load the real HEAD→worktree text for this
+        // one file on demand so opening it stays fast.
+        let uncommitted = self.uncommitted_selected;
+        let is_created = file.old_text.is_none();
+        let is_deleted = file.new_text.is_none();
         let editor_handle = editor.downgrade();
         let repository_handle = repository.downgrade();
         self._file_diff_task = Some(cx.spawn_in(window, async move |_this, cx| {
+            let file = if uncommitted {
+                let Some(project_path) = repository_handle
+                    .update(cx, |repository, cx| {
+                        repository.repo_path_to_project_path(&repo_path, cx)
+                    })
+                    .ok()
+                    .flatten()
+                else {
+                    return;
+                };
+                let Ok(buffer_task) =
+                    project_handle.update(cx, |project, cx| project.open_buffer(project_path, cx))
+                else {
+                    return;
+                };
+                let Ok(buffer) = buffer_task.await else {
+                    return;
+                };
+                let Ok(diff_task) = project_handle.update(cx, |project, cx| {
+                    project.open_uncommitted_diff(buffer.clone(), cx)
+                }) else {
+                    return;
+                };
+                let Ok(buffer_diff) = diff_task.await else {
+                    return;
+                };
+                let head_text =
+                    buffer_diff.read_with(cx, |buffer_diff, cx| buffer_diff.base_text_string(cx));
+                let worktree_text = buffer.read_with(cx, |buffer, _| buffer.text());
+                let old_text = if is_created { None } else { head_text };
+                let new_text = if is_deleted {
+                    None
+                } else {
+                    Some(worktree_text)
+                };
+                let is_binary = old_text
+                    .as_deref()
+                    .is_some_and(|text| is_binary_content(text.as_bytes()))
+                    || new_text
+                        .as_deref()
+                        .is_some_and(|text| is_binary_content(text.as_bytes()));
+                CommitFile {
+                    path: repo_path,
+                    old_text,
+                    new_text,
+                    is_binary,
+                }
+            } else {
+                file
+            };
+
             add_commit_file_to_diff_editor(
                 &editor_handle,
                 &repository_handle,
@@ -2397,6 +2631,8 @@ impl GitGraph {
         }
 
         self.selected_entry_idx = Some(idx);
+        self.uncommitted_selected = false;
+        self.user_selected = true;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
         self.changed_files_expanded_dirs.clear();
@@ -2406,8 +2642,11 @@ impl GitGraph {
         self.pending_open_first_file = false;
         self.changed_files_scroll_handle
             .scroll_to_item(0, ScrollStrategy::Top);
+        let display_row = idx + self.uncommitted_row_offset(cx);
         self.table_interaction_state.update(cx, |state, cx| {
-            state.scroll_handle.scroll_to_item(idx, scroll_strategy);
+            state
+                .scroll_handle
+                .scroll_to_item(display_row, scroll_strategy);
             cx.notify();
         });
 
@@ -2503,6 +2742,96 @@ impl GitGraph {
             scroll_handle: ScrollHandle::new(),
         });
         self._selected_commit_message_task = None;
+        cx.notify();
+    }
+
+    fn has_uncommitted_changes(&self, cx: &App) -> bool {
+        self.get_repository(cx).is_some_and(|repository| {
+            repository
+                .read(cx)
+                .cached_status()
+                .any(|entry| entry.status.has_changes())
+        })
+    }
+
+    /// Number of synthetic rows shown above the commits (1 for the uncommitted
+    /// row, 0 otherwise). Commit index `i` is shown at display row `i + offset`.
+    fn uncommitted_row_offset(&self, cx: &App) -> usize {
+        if !matches!(self.log_source, LogSource::Path(_)) && self.has_uncommitted_changes(cx) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Selects the synthetic "uncommitted changes" row, loading the working
+    /// tree's HEAD→worktree diff into `selected_commit_diff` so the file list
+    /// and inline diff reuse the same machinery as a real commit.
+    fn select_uncommitted(&mut self, cx: &mut Context<Self>) {
+        self.selected_entry_idx = None;
+        self.uncommitted_selected = true;
+        self.user_selected = true;
+        self.pending_select_sha = None;
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self.changed_files_expanded_dirs.clear();
+        self.selected_file = None;
+        self.file_diff_editor = None;
+        self._file_diff_task = None;
+        self.pending_open_first_file = false;
+        self.changed_files_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
+        // The uncommitted row is display row 0 in the graph.
+        self.table_interaction_state.update(cx, |state, cx| {
+            state
+                .scroll_handle
+                .scroll_to_item(0, ScrollStrategy::Nearest);
+            cx.notify();
+        });
+
+        self.reload_uncommitted_diff(cx);
+        cx.emit(ItemEvent::Edit);
+        cx.notify();
+    }
+
+    /// Builds the uncommitted file list synchronously from the cached git
+    /// status, so the row populates instantly and stays in sync with status.
+    /// The per-file diff text is loaded lazily by [`Self::select_file`] when a
+    /// file is opened, so we store placeholder text whose presence only encodes
+    /// the added/modified/deleted state for the list's status icons.
+    fn reload_uncommitted_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+
+        let mut files = Vec::new();
+        let mut total_added = 0usize;
+        let mut total_removed = 0usize;
+        for entry in repository.read(cx).cached_status() {
+            if !entry.status.has_changes() {
+                continue;
+            }
+            let (old_text, new_text) = if entry.status.is_created() {
+                (None, Some(String::new()))
+            } else if entry.status.is_deleted() {
+                (Some(String::new()), None)
+            } else {
+                (Some(String::new()), Some(String::new()))
+            };
+            if let Some(stat) = entry.diff_stat {
+                total_added += stat.added as usize;
+                total_removed += stat.deleted as usize;
+            }
+            files.push(CommitFile {
+                path: entry.repo_path.clone(),
+                old_text,
+                new_text,
+                is_binary: false,
+            });
+        }
+
+        self.selected_commit_diff = Some(CommitDiff { files });
+        self.selected_commit_diff_stats = Some((total_added, total_removed));
         cx.notify();
     }
 
@@ -2948,11 +3277,238 @@ impl GitGraph {
             .into_any_element()
     }
 
+    /// The changed-files list (count header, diff-stat, tree toggle, and the
+    /// scrollable list itself). Shared by the commit details panel and the
+    /// uncommitted-changes panel; both read `selected_commit_diff`.
+    /// The changed-files list (count header, diff-stat, tree toggle, and the
+    /// scrollable list itself). Shared by the commit details panel and the
+    /// uncommitted-changes panel; both read `selected_commit_diff`.
+    fn render_changed_files_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let changed_files_count = self
+            .selected_commit_diff
+            .as_ref()
+            .map(|diff| diff.files.len())
+            .unwrap_or(0);
+
+        let (total_lines_added, total_lines_removed) =
+            self.selected_commit_diff_stats.unwrap_or((0, 0));
+
+        let changed_file_entries: Vec<ChangedFileEntry> = self
+            .selected_commit_diff
+            .as_ref()
+            .map(|diff| {
+                let mut files = diff.files.iter().collect::<Vec<_>>();
+                if !self.changed_files_view_mode.is_tree() {
+                    files.sort_by_key(|file| file.status());
+                }
+                files
+                    .into_iter()
+                    .map(|file| ChangedFileEntry::from_commit_file(file, cx))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let changed_file_entries = Rc::new(changed_file_entries);
+        let tree_entries: Rc<Vec<ChangedFileTreeEntry>> = if self.changed_files_view_mode.is_tree()
+        {
+            Rc::new(build_changed_file_tree_entries(
+                changed_file_entries.as_ref().clone(),
+                &self.changed_files_expanded_dirs,
+            ))
+        } else {
+            Rc::default()
+        };
+
+        let is_tree_view = self.changed_files_view_mode.is_tree();
+        let view_toggle = IconButton::new("toggle-changed-files-view", IconName::ListTree)
+            .icon_size(IconSize::Small)
+            .toggle_state(self.changed_files_view_mode.is_tree())
+            .tooltip({
+                let tooltip = if is_tree_view {
+                    "Show Flat View"
+                } else {
+                    "Show Tree View"
+                };
+                move |_, cx| Tooltip::for_action(tooltip, &ToggleChangedFilesView, cx)
+            })
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.changed_files_view_mode = this.changed_files_view_mode.toggled();
+                this.changed_files_scroll_handle
+                    .scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
+            }));
+
+        v_flex()
+            .min_w_0()
+            .flex_1()
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .p_2()
+                    .pr_3()
+                    .pb_1()
+                    .gap_1()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Label::new(format!(
+                                    "{} Changed {}",
+                                    changed_files_count,
+                                    if changed_files_count == 1 {
+                                        "File"
+                                    } else {
+                                        "Files"
+                                    }
+                                ))
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                            )
+                            .child(Divider::vertical())
+                            .child(view_toggle),
+                    )
+                    .child(DiffStat::new(
+                        "commit-diff-stat",
+                        total_lines_added,
+                        total_lines_removed,
+                    )),
+            )
+            .child(
+                div()
+                    .id("changed-files-container")
+                    .flex_1()
+                    .min_h_0()
+                    .child({
+                        let flat_entries = changed_file_entries;
+
+                        let entry_count = if is_tree_view {
+                            tree_entries.len()
+                        } else {
+                            flat_entries.len()
+                        };
+                        let git_graph = cx.weak_entity();
+                        let indent_tree_entries = tree_entries.clone();
+                        let selected_file = self.selected_file.clone();
+                        uniform_list(
+                            "changed-files-list",
+                            entry_count,
+                            move |range, _window, cx| {
+                                range
+                                    .map(|ix| {
+                                        if is_tree_view {
+                                            match &tree_entries[ix] {
+                                                ChangedFileTreeEntry::Directory(entry) => {
+                                                    entry.render(ix, git_graph.clone(), cx)
+                                                }
+                                                ChangedFileTreeEntry::File(entry) => {
+                                                    let is_selected = selected_file
+                                                        .as_ref()
+                                                        == Some(&entry.entry.repo_path);
+                                                    entry.entry.render(
+                                                        ix,
+                                                        entry.depth,
+                                                        None,
+                                                        is_selected,
+                                                        git_graph.clone(),
+                                                        cx,
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            let directory_label = (!flat_entries[ix]
+                                                .dir_path
+                                                .is_empty())
+                                            .then(|| flat_entries[ix].dir_path.clone());
+                                            let is_selected = selected_file.as_ref()
+                                                == Some(&flat_entries[ix].repo_path);
+                                            flat_entries[ix].render(
+                                                ix,
+                                                0,
+                                                directory_label,
+                                                is_selected,
+                                                git_graph.clone(),
+                                                cx,
+                                            )
+                                        }
+                                    })
+                                    .collect()
+                            },
+                        )
+                        .when(is_tree_view, |list| {
+                            list.with_decoration(
+                                ui::indent_guides(
+                                    px(TREE_INDENT),
+                                    IndentGuideColors::panel(cx),
+                                )
+                                .with_left_offset(
+                                    ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET - px(2.),
+                                )
+                                .with_compute_indents_fn(
+                                    cx.entity(),
+                                    move |_, range, _window, _cx| {
+                                        range
+                                            .map(|ix| match indent_tree_entries.get(ix) {
+                                                Some(ChangedFileTreeEntry::Directory(
+                                                    entry,
+                                                )) => entry.depth,
+                                                Some(ChangedFileTreeEntry::File(entry)) => {
+                                                    entry.depth
+                                                }
+                                                None => 0,
+                                            })
+                                            .collect()
+                                    },
+                                ),
+                            )
+                        })
+                        .size_full()
+                        .track_scroll(&self.changed_files_scroll_handle)
+                    })
+                    .vertical_scrollbar_for(&self.changed_files_scroll_handle, window, cx),
+            )
+            .into_any_element()
+    }
+
+
+    /// The details panel for the synthetic uncommitted-changes row. Unlike the
+    /// commit panel there is no header (no sha/author/date/message) — just the
+    /// changed-files list.
+    fn render_uncommitted_detail_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .min_w(px(300.))
+            .h_full()
+            .bg(cx.theme().colors().editor_background)
+            .flex_basis(DefiniteLength::Fraction(
+                self.commit_details_split_state.read(cx).right_ratio(),
+            ))
+            .child(
+                h_flex()
+                    .p_2()
+                    .w_full()
+                    .child(Label::new("Uncommitted Changes").color(Color::Muted)),
+            )
+            .child(Divider::horizontal())
+            .child(self.render_changed_files_section(window, cx))
+            .into_any_element()
+    }
+
     fn render_commit_detail_panel(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if self.uncommitted_selected {
+            return self.render_uncommitted_detail_panel(window, cx);
+        }
         let Some(selected_idx) = self.selected_entry_idx else {
             return Empty.into_any_element();
         };
@@ -3032,59 +3588,6 @@ impl GitGraph {
                 .size(px(32.))
                 .render(window, cx)
         };
-
-        let changed_files_count = self
-            .selected_commit_diff
-            .as_ref()
-            .map(|diff| diff.files.len())
-            .unwrap_or(0);
-
-        let (total_lines_added, total_lines_removed) =
-            self.selected_commit_diff_stats.unwrap_or((0, 0));
-
-        let changed_file_entries: Vec<ChangedFileEntry> = self
-            .selected_commit_diff
-            .as_ref()
-            .map(|diff| {
-                let mut files = diff.files.iter().collect::<Vec<_>>();
-                if !self.changed_files_view_mode.is_tree() {
-                    files.sort_by_key(|file| file.status());
-                }
-                files
-                    .into_iter()
-                    .map(|file| ChangedFileEntry::from_commit_file(file, cx))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let changed_file_entries = Rc::new(changed_file_entries);
-        let tree_entries: Rc<Vec<ChangedFileTreeEntry>> = if self.changed_files_view_mode.is_tree()
-        {
-            Rc::new(build_changed_file_tree_entries(
-                changed_file_entries.as_ref().clone(),
-                &self.changed_files_expanded_dirs,
-            ))
-        } else {
-            Rc::default()
-        };
-
-        let is_tree_view = self.changed_files_view_mode.is_tree();
-        let view_toggle = IconButton::new("toggle-changed-files-view", IconName::ListTree)
-            .icon_size(IconSize::Small)
-            .toggle_state(self.changed_files_view_mode.is_tree())
-            .tooltip({
-                let tooltip = if is_tree_view {
-                    "Show Flat View"
-                } else {
-                    "Show Tree View"
-                };
-                move |_, cx| Tooltip::for_action(tooltip, &ToggleChangedFilesView, cx)
-            })
-            .on_click(cx.listener(|this, _, _window, cx| {
-                this.changed_files_view_mode = this.changed_files_view_mode.toggled();
-                this.changed_files_scroll_handle
-                    .scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
-            }));
 
         v_flex()
             .min_w(px(300.))
@@ -3264,138 +3767,7 @@ impl GitGraph {
             .child(Divider::horizontal())
             .child(self.render_commit_message(window, cx))
             .child(Divider::horizontal())
-            .child(
-                v_flex()
-                    .min_w_0()
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .p_2()
-                            .pr_3()
-                            .pb_1()
-                            .gap_1()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Label::new(format!(
-                                            "{} Changed {}",
-                                            changed_files_count,
-                                            if changed_files_count == 1 {
-                                                "File"
-                                            } else {
-                                                "Files"
-                                            }
-                                        ))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted),
-                                    )
-                                    .child(Divider::vertical())
-                                    .child(view_toggle),
-                            )
-                            .child(DiffStat::new(
-                                "commit-diff-stat",
-                                total_lines_added,
-                                total_lines_removed,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("changed-files-container")
-                            .flex_1()
-                            .min_h_0()
-                            .child({
-                                let flat_entries = changed_file_entries;
-
-                                let entry_count = if is_tree_view {
-                                    tree_entries.len()
-                                } else {
-                                    flat_entries.len()
-                                };
-                                let git_graph = cx.weak_entity();
-                                let indent_tree_entries = tree_entries.clone();
-                                let selected_file = self.selected_file.clone();
-                                uniform_list(
-                                    "changed-files-list",
-                                    entry_count,
-                                    move |range, _window, cx| {
-                                        range
-                                            .map(|ix| {
-                                                if is_tree_view {
-                                                    match &tree_entries[ix] {
-                                                        ChangedFileTreeEntry::Directory(entry) => {
-                                                            entry.render(ix, git_graph.clone(), cx)
-                                                        }
-                                                        ChangedFileTreeEntry::File(entry) => {
-                                                            let is_selected = selected_file
-                                                                .as_ref()
-                                                                == Some(&entry.entry.repo_path);
-                                                            entry.entry.render(
-                                                                ix,
-                                                                entry.depth,
-                                                                None,
-                                                                is_selected,
-                                                                git_graph.clone(),
-                                                                cx,
-                                                            )
-                                                        }
-                                                    }
-                                                } else {
-                                                    let directory_label = (!flat_entries[ix]
-                                                        .dir_path
-                                                        .is_empty())
-                                                    .then(|| flat_entries[ix].dir_path.clone());
-                                                    let is_selected = selected_file.as_ref()
-                                                        == Some(&flat_entries[ix].repo_path);
-                                                    flat_entries[ix].render(
-                                                        ix,
-                                                        0,
-                                                        directory_label,
-                                                        is_selected,
-                                                        git_graph.clone(),
-                                                        cx,
-                                                    )
-                                                }
-                                            })
-                                            .collect()
-                                    },
-                                )
-                                .when(is_tree_view, |list| {
-                                    list.with_decoration(
-                                        ui::indent_guides(
-                                            px(TREE_INDENT),
-                                            IndentGuideColors::panel(cx),
-                                        )
-                                        .with_left_offset(
-                                            ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET - px(2.),
-                                        )
-                                        .with_compute_indents_fn(
-                                            cx.entity(),
-                                            move |_, range, _window, _cx| {
-                                                range
-                                                    .map(|ix| match indent_tree_entries.get(ix) {
-                                                        Some(ChangedFileTreeEntry::Directory(
-                                                            entry,
-                                                        )) => entry.depth,
-                                                        Some(ChangedFileTreeEntry::File(entry)) => {
-                                                            entry.depth
-                                                        }
-                                                        None => 0,
-                                                    })
-                                                    .collect()
-                                            },
-                                        ),
-                                    )
-                                })
-                                .size_full()
-                                .track_scroll(&self.changed_files_scroll_handle)
-                            })
-                            .vertical_scrollbar_for(&self.changed_files_scroll_handle, window, cx),
-                    ),
-            )
+            .child(self.render_changed_files_section(window, cx))
             .child(Divider::horizontal())
             .child(
                 h_flex().p_1p5().w_full().child(
@@ -3415,6 +3787,34 @@ impl GitGraph {
             .into_any_element()
     }
 
+    /// The row index, lane, and color index of the currently checked-out
+    /// commit, so the uncommitted row's node and dotted connector line up with
+    /// HEAD.
+    fn head_commit_position(&self, cx: &App) -> Option<(usize, usize, usize)> {
+        let repository = self.get_repository(cx)?;
+        let head_branch_name: Option<SharedString> = repository
+            .read(cx)
+            .snapshot()
+            .branch
+            .as_ref()
+            .map(|branch| SharedString::from(branch.name().to_string()));
+        self.graph_data
+            .commits
+            .iter()
+            .enumerate()
+            .find(|(_, commit)| {
+                commit
+                    .data
+                    .ref_names
+                    .iter()
+                    .any(|name| Self::is_head_ref(name.as_ref(), &head_branch_name))
+            })
+            .map(|(index, commit)| (index, commit.lane, commit.color_idx))
+    }
+
+    /// The synthetic "uncommitted changes" row, drawn as a fixed row above the
+    /// scrolling commit list. Its node sits on HEAD's lane with a dotted line
+    /// dropping toward HEAD's commit node just below.
     fn render_graph_canvas(&self, window: &Window, cx: &mut Context<GitGraph>) -> impl IntoElement {
         let row_height = Self::row_height(window, cx);
         let visible_row_count = self.visible_row_count(window, cx);
@@ -3427,8 +3827,13 @@ impl GitGraph {
             .map(|size| size.item.height)
             .unwrap_or(window.viewport_size().height);
         let loaded_commit_count = self.graph_data.commits.len();
+        // The uncommitted row, when present, is display row 0; commit `i` is
+        // drawn at display row `i + offset`. Everything below works in display
+        // rows, so scroll, hit-testing, and selection reuse the commit paths.
+        let offset = self.uncommitted_row_offset(cx);
+        let display_count = loaded_commit_count + offset;
 
-        let content_height = row_height * loaded_commit_count;
+        let content_height = row_height * display_count;
         let max_scroll = (content_height - viewport_height).max(px(0.));
         let scroll_offset_y = (-table_state.scroll_offset().y).clamp(px(0.), max_scroll);
 
@@ -3443,18 +3848,35 @@ impl GitGraph {
         };
         let last_visible_row = first_visible_row + visible_row_count + 1;
 
-        let viewport_range = first_visible_row.min(loaded_commit_count.saturating_sub(1))
-            ..(last_visible_row).min(loaded_commit_count);
-        let rows = self.graph_data.commits[viewport_range.clone()].to_vec();
-        let commit_lines: Vec<_> = self
+        let viewport_range = first_visible_row.min(display_count.saturating_sub(1))
+            ..last_visible_row.min(display_count);
+        let rows: Vec<Option<Rc<CommitEntry>>> = viewport_range
+            .clone()
+            .map(|display_row| {
+                display_row
+                    .checked_sub(offset)
+                    .and_then(|commit_idx| self.graph_data.commits.get(commit_idx).cloned())
+            })
+            .collect();
+        // The dotted connector from the uncommitted row down to HEAD's node, in
+        // HEAD's lane, wherever HEAD sits in the list.
+        let uncommitted_connector = (offset == 1)
+            .then(|| self.head_commit_position(cx))
+            .flatten()
+            .map(|(head_commit_idx, head_lane, head_color_idx)| {
+                (head_commit_idx + offset, head_lane, head_color_idx)
+            });
+        // Shift the commit lines down by the uncommitted-row offset so they line
+        // up with the commits' display rows; lanes (columns) are unchanged.
+        let commit_lines: Vec<CommitLine> = self
             .graph_data
             .lines
             .iter()
+            .map(|line| line.shifted(offset))
             .filter(|line| {
                 line.full_interval.start <= viewport_range.end
                     && line.full_interval.end >= viewport_range.start
             })
-            .cloned()
             .collect();
 
         let remote = self
@@ -3473,38 +3895,40 @@ impl GitGraph {
             })
             .filter(|remote| remote.host_supports_avatars());
 
-        let avatar_assets: Vec<Option<CommitAvatarAsset>> =
-            match (&remote, self.get_repository(cx)) {
-                (Some(remote), Some(repository)) => repository.update(cx, |repository, cx| {
-                    self.graph_data.commits[viewport_range.clone()]
-                        .iter()
-                        .map(|commit| {
-                            let CommitDataState::Loaded(data) =
-                                repository.fetch_commit_data(commit.data.sha, false, cx)
-                            else {
-                                return None;
-                            };
-                            // A lookup without the author email is cached
-                            // permanently as a miss under (sha, host), so wait
-                            // until the email has loaded.
-                            if data.author_email.is_empty() {
-                                return None;
-                            }
-                            Some(CommitAvatarAsset::new(
-                                remote.clone(),
-                                commit.data.sha.to_string().into(),
-                                Some(data.author_email.clone()),
-                            ))
-                        })
-                        .collect()
-                }),
-                _ => Vec::new(),
-            };
+        // Aligned 1:1 with `rows`; the uncommitted row has no avatar.
+        let avatar_assets: Vec<Option<CommitAvatarAsset>> = match (&remote, self.get_repository(cx))
+        {
+            (Some(remote), Some(repository)) => repository.update(cx, |repository, cx| {
+                rows.iter()
+                    .map(|row| {
+                        let commit = row.as_ref()?;
+                        let CommitDataState::Loaded(data) =
+                            repository.fetch_commit_data(commit.data.sha, false, cx)
+                        else {
+                            return None;
+                        };
+                        // A lookup without the author email is cached
+                        // permanently as a miss under (sha, host), so wait
+                        // until the email has loaded.
+                        if data.author_email.is_empty() {
+                            return None;
+                        }
+                        Some(CommitAvatarAsset::new(
+                            remote.clone(),
+                            commit.data.sha.to_string().into(),
+                            Some(data.author_email.clone()),
+                        ))
+                    })
+                    .collect()
+            }),
+            _ => Vec::new(),
+        };
 
         let mut lines: BTreeMap<usize, Vec<_>> = BTreeMap::new();
 
         let hovered_entry_idx = self.hovered_entry_idx;
         let selected_entry_idx = self.selected_entry_idx;
+        let uncommitted_selected = self.uncommitted_selected;
         let context_menu_entry_idx = self.context_menu.as_ref().and_then(|menu| menu.entry_idx);
         let is_focused = self.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
@@ -3526,10 +3950,16 @@ impl GitGraph {
 
                     for visible_row_idx in 0..rows.len() {
                         let absolute_row_idx = first_visible_row + visible_row_idx;
-                        let is_hovered = hovered_entry_idx == Some(absolute_row_idx);
-                        let is_selected = selected_entry_idx == Some(absolute_row_idx);
+                        let is_uncommitted_row = offset == 1 && absolute_row_idx == 0;
+                        let commit_idx = absolute_row_idx.checked_sub(offset);
+                        let is_hovered = !is_uncommitted_row && hovered_entry_idx == commit_idx;
+                        let is_selected = if is_uncommitted_row {
+                            uncommitted_selected
+                        } else {
+                            selected_entry_idx == commit_idx
+                        };
                         let is_context_menu_target =
-                            context_menu_entry_idx == Some(absolute_row_idx);
+                            !is_uncommitted_row && context_menu_entry_idx == commit_idx;
 
                         if is_hovered || is_selected || is_context_menu_target {
                             let row_y = bounds.origin.y + visible_row_idx as f32 * row_height
@@ -3720,13 +4150,49 @@ impl GitGraph {
                     // before it, so avatars cover the line endpoints beneath
                     // them.
                     window.paint_layer(bounds, |window| {
+                        let display_row_center = |display_row: usize| {
+                            bounds.origin.y
+                                + (display_row as f32 - first_visible_row as f32) * row_height
+                                + row_height / 2.0
+                                - vertical_scroll_offset
+                        };
+                        let node_radius = COMMIT_AVATAR_RADIUS.min(row_height / 2.0 - px(1.0));
+
+                        if let Some((head_display_row, head_lane, head_color_idx)) =
+                            uncommitted_connector
+                        {
+                            let head_x = lane_center_x(bounds, head_lane as f32);
+                            let color = accent_colors.color_for_index(head_color_idx as u32);
+                            let mut builder =
+                                PathBuilder::stroke(LINE_WIDTH).dash_array(&[px(2.0), px(2.0)]);
+                            builder.move_to(point(head_x, display_row_center(0) + node_radius));
+                            builder.line_to(point(head_x, display_row_center(head_display_row)));
+                            if let Ok(path) = builder.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
                         for (row_idx, row) in rows.into_iter().enumerate() {
-                            let row_color = accent_colors.color_for_index(row.color_idx as u32);
                             let row_y_center =
                                 bounds.origin.y + row_idx as f32 * row_height + row_height / 2.0
                                     - vertical_scroll_offset;
 
-                            let commit_x = lane_center_x(bounds, row.lane as f32);
+                            let Some(commit) = row else {
+                                // The uncommitted row: a dashed node on HEAD's lane.
+                                let (lane, color_idx) = uncommitted_connector
+                                    .map(|(_, lane, color_idx)| (lane, color_idx))
+                                    .unwrap_or((0, 0));
+                                draw_dashed_circle(
+                                    lane_center_x(bounds, lane as f32),
+                                    row_y_center,
+                                    node_radius,
+                                    accent_colors.color_for_index(color_idx as u32),
+                                    window,
+                                );
+                                continue;
+                            };
+
+                            let row_color = accent_colors.color_for_index(commit.color_idx as u32);
+                            let commit_x = lane_center_x(bounds, commit.lane as f32);
 
                             let avatar_image = avatar_assets
                                 .get(row_idx)
@@ -3781,7 +4247,8 @@ impl GitGraph {
             let row_height = Self::row_height(window, cx);
             let absolute_row = (absolute_y / row_height).floor() as usize;
 
-            if absolute_row < self.graph_data.commits.len() {
+            let display_count = self.graph_data.commits.len() + self.uncommitted_row_offset(cx);
+            if absolute_row < display_count {
                 return Some(absolute_row);
             }
         }
@@ -3795,13 +4262,13 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(row) = self.row_at_position(event.position.y, window, cx) {
-            if self.hovered_entry_idx != Some(row) {
-                self.hovered_entry_idx = Some(row);
-                cx.notify();
-            }
-        } else if self.hovered_entry_idx.is_some() {
-            self.hovered_entry_idx = None;
+        // `row_at_position` returns a display row; hover tracks commit indices,
+        // so the uncommitted row maps to `None` (no hover highlight).
+        let hovered_commit = self
+            .row_at_position(event.position.y, window, cx)
+            .and_then(|display_row| display_row.checked_sub(self.uncommitted_row_offset(cx)));
+        if self.hovered_entry_idx != hovered_commit {
+            self.hovered_entry_idx = hovered_commit;
             cx.notify();
         }
     }
@@ -3843,8 +4310,14 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(row) = self.row_at_position(event.position().y, window, cx) {
-            self.handle_entry_click(row, event, ScrollStrategy::Nearest, None, window, cx);
+        let Some(display_row) = self.row_at_position(event.position().y, window, cx) else {
+            return;
+        };
+        let offset = self.uncommitted_row_offset(cx);
+        if offset == 1 && display_row == 0 {
+            self.select_uncommitted(cx);
+        } else if let Some(commit_idx) = display_row.checked_sub(offset) {
+            self.handle_entry_click(commit_idx, event, ScrollStrategy::Nearest, None, window, cx);
         }
     }
 
@@ -3865,11 +4338,13 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = self.row_at_position(event.position.y, window, cx) else {
+        let Some(display_row) = self.row_at_position(event.position.y, window, cx) else {
             return;
         };
-
-        self.handle_entry_secondary_mouse_down(row, event, window, cx);
+        // The uncommitted row has no context menu.
+        if let Some(commit_idx) = display_row.checked_sub(self.uncommitted_row_offset(cx)) {
+            self.handle_entry_secondary_mouse_down(commit_idx, event, window, cx);
+        }
     }
 
     fn handle_graph_scroll(
@@ -4132,10 +4607,15 @@ impl Render for GitGraph {
                 .and_then(|data| data.error.clone())
         });
 
-        let content = if commit_count == 0 {
+        // Hold the page on the loading spinner until the working-tree status
+        // has been scanned, so the default selection (uncommitted vs newest
+        // commit) is correct on the first paint instead of flashing a commit.
+        let status_ready = self.status_ready(cx);
+        let still_loading = is_loading || !status_ready;
+        let content = if commit_count == 0 || !status_ready {
             let message = if let Some(error) = &error {
                 format!("Error loading: {}", error)
-            } else if is_loading {
+            } else if still_loading {
                 "Loading".to_string()
             } else {
                 "No commits found".to_string()
@@ -4149,7 +4629,7 @@ impl Render for GitGraph {
                 .gap_1()
                 .justify_center()
                 .child(label)
-                .when(is_loading && error.is_none(), |this| {
+                .when(still_loading && error.is_none(), |this| {
                     this.child(self.render_loading_spinner(cx))
                 })
         } else {
@@ -4258,6 +4738,9 @@ impl Render for GitGraph {
                             let row_height = Self::row_height(window, cx);
                             let selected_entry_idx = self.selected_entry_idx;
                             let hovered_entry_idx = self.hovered_entry_idx;
+                            let uncommitted_selected = self.uncommitted_selected;
+                            let offset = self.uncommitted_row_offset(cx);
+                            let display_count = commit_count + offset;
                             let context_menu_entry_idx =
                                 self.context_menu.as_ref().and_then(|menu| menu.entry_idx);
                             let weak_self = cx.weak_entity();
@@ -4296,10 +4779,17 @@ impl Render for GitGraph {
                                 .width_config(table_width_config)
                                 .column_filter(table_filter)
                                 .map_row(move |(index, row), window, cx| {
-                                    let is_selected = selected_entry_idx == Some(index);
-                                    let is_hovered = hovered_entry_idx == Some(index);
+                                    let is_uncommitted = offset == 1 && index == 0;
+                                    let commit_idx = index.checked_sub(offset);
+                                    let is_selected = if is_uncommitted {
+                                        uncommitted_selected
+                                    } else {
+                                        selected_entry_idx == commit_idx
+                                    };
+                                    let is_hovered =
+                                        !is_uncommitted && hovered_entry_idx == commit_idx;
                                     let is_context_menu_target =
-                                        context_menu_entry_idx == Some(index);
+                                        !is_uncommitted && context_menu_entry_idx == commit_idx;
                                     let table_focus_handle = table_focus_handle.clone();
                                     let is_focused = focus_handle.is_focused(window)
                                         || table_focus_handle.is_focused(window);
@@ -4324,14 +4814,21 @@ impl Render for GitGraph {
                                             |row| row.bg(hover_bg),
                                         )
                                         .on_hover(move |&is_hovered, _, cx| {
+                                            let Some(commit_idx) = commit_idx else {
+                                                return;
+                                            };
                                             weak_for_hover
                                                 .update(cx, |this, cx| {
                                                     if is_hovered {
-                                                        if this.hovered_entry_idx != Some(index) {
-                                                            this.hovered_entry_idx = Some(index);
+                                                        if this.hovered_entry_idx
+                                                            != Some(commit_idx)
+                                                        {
+                                                            this.hovered_entry_idx =
+                                                                Some(commit_idx);
                                                             cx.notify();
                                                         }
-                                                    } else if this.hovered_entry_idx == Some(index)
+                                                    } else if this.hovered_entry_idx
+                                                        == Some(commit_idx)
                                                     {
                                                         this.hovered_entry_idx = None;
                                                         cx.notify();
@@ -4341,24 +4838,31 @@ impl Render for GitGraph {
                                         })
                                         .on_click(move |event, window, cx| {
                                             weak.update(cx, |this, cx| {
-                                                this.handle_entry_click(
-                                                    index,
-                                                    event,
-                                                    ScrollStrategy::Center,
-                                                    Some(&table_focus_handle),
-                                                    window,
-                                                    cx,
-                                                );
+                                                if is_uncommitted {
+                                                    this.select_uncommitted(cx);
+                                                } else if let Some(commit_idx) = commit_idx {
+                                                    this.handle_entry_click(
+                                                        commit_idx,
+                                                        event,
+                                                        ScrollStrategy::Center,
+                                                        Some(&table_focus_handle),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
                                             })
                                             .ok();
                                         })
                                         .on_mouse_down(
                                             MouseButton::Right,
                                             move |event: &MouseDownEvent, window, cx| {
+                                                let Some(commit_idx) = commit_idx else {
+                                                    return;
+                                                };
                                                 weak_for_context_menu
                                                     .update(cx, |this, cx| {
                                                         this.handle_entry_secondary_mouse_down(
-                                                            index, event, window, cx,
+                                                            commit_idx, event, window, cx,
                                                         );
                                                     })
                                                     .ok();
@@ -4368,7 +4872,7 @@ impl Render for GitGraph {
                                 })
                                 .uniform_list(
                                     "git-graph-commits",
-                                    commit_count,
+                                    display_count,
                                     cx.processor(Self::render_table_rows),
                                 );
 
@@ -4452,10 +4956,13 @@ impl Render for GitGraph {
                         state.commit_ratio();
                     });
                 }))
-                .when(self.selected_entry_idx.is_some(), |this| {
-                    this.child(self.render_commit_view_resize_handle(window, cx))
-                        .child(self.render_commit_detail_panel(window, cx))
-                })
+                .when(
+                    self.selected_entry_idx.is_some() || self.uncommitted_selected,
+                    |this| {
+                        this.child(self.render_commit_view_resize_handle(window, cx))
+                            .child(self.render_commit_detail_panel(window, cx))
+                    },
+                )
         };
 
         div()
@@ -6935,7 +7442,9 @@ mod tests {
                      the table has not been laid out",
             );
 
-            let measured_item_height = item_size.contents.height / commit_count as f32;
+            // The list also includes the uncommitted row when the tree is dirty.
+            let item_count = commit_count + graph.uncommitted_row_offset(cx);
+            let measured_item_height = item_size.contents.height / item_count as f32;
             let computed_row_height = GitGraph::row_height(window, cx);
 
             assert_eq!(
@@ -7277,9 +7786,11 @@ mod tests {
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.graph_data.commits.len(), 10);
         });
-        // The newest commit is selected by default once the graph loads.
+        // The fixture's working tree is dirty (untracked file.txt), so the
+        // uncommitted row is selected by default rather than the newest commit.
         git_graph.read_with(&*cx, |graph, _| {
-            assert_eq!(graph.selected_entry_idx, Some(0));
+            assert!(graph.uncommitted_selected);
+            assert_eq!(graph.selected_entry_idx, None);
         });
 
         git_graph.update_in(cx, |graph, window, cx| {
