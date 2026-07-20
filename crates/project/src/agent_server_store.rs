@@ -21,7 +21,9 @@ use rpc::{AnyProtoClient, TypedEnvelope, proto};
 use schemars::JsonSchema;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use settings::{AgentConfigOptionValue, RegisterSetting, SettingsStore, update_settings_file};
+use settings::{
+    AgentConfigOptionValue, AgentSessionMeta, RegisterSetting, SettingsStore, update_settings_file,
+};
 use sha2::{Digest, Sha256};
 use url::Url;
 use util::{ResultExt as _, debug_panic};
@@ -235,6 +237,7 @@ impl AgentServerStore {
                     env: Default::default(),
                     default_config_options: HashMap::default(),
                     favorite_config_option_values: HashMap::default(),
+                    session_meta: None,
                 }),
             );
         });
@@ -1534,6 +1537,10 @@ pub enum CustomAgentServerSettings {
         ///
         /// Default: {}
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Session options forwarded to the agent when creating a session.
+        ///
+        /// Default: None
+        session_meta: Option<AgentSessionMeta>,
     },
     Registry {
         /// Additional environment variables to pass to the agent.
@@ -1558,6 +1565,10 @@ pub enum CustomAgentServerSettings {
         ///
         /// Default: {}
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Session options forwarded to the agent when creating a session.
+        ///
+        /// Default: None
+        session_meta: Option<AgentSessionMeta>,
     },
 }
 
@@ -1615,6 +1626,7 @@ impl From<settings::CustomAgentServerSettings> for CustomAgentServerSettings {
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                session_meta,
             } => CustomAgentServerSettings::Custom {
                 command: AgentServerCommand {
                     path: PathBuf::from(shellexpand::tilde(&path.to_string_lossy()).as_ref()),
@@ -1624,17 +1636,20 @@ impl From<settings::CustomAgentServerSettings> for CustomAgentServerSettings {
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                session_meta,
             },
             settings::CustomAgentServerSettings::Registry {
                 env,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                session_meta,
             } => CustomAgentServerSettings::Registry {
                 env,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                session_meta,
             },
         }
     }
@@ -1718,6 +1733,7 @@ mod tests {
                                     default_mode: None,
                                     default_config_options: HashMap::default(),
                                     favorite_config_option_values: HashMap::default(),
+                                    session_meta: None,
                                 }
                                 .into(),
                             )

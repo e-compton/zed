@@ -716,6 +716,61 @@ impl From<bool> for AgentConfigOptionValue {
     }
 }
 
+/// Session options forwarded to the agent in the `_meta` field of session
+/// new/load/resume requests. Understood by the Claude agent server; other
+/// agents ignore them.
+#[with_fallible_options]
+#[derive(Deserialize, Serialize, Clone, Default, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct AgentSessionMeta {
+    /// Replaces the agent's built-in system prompt entirely. The built-in
+    /// prompt carries the agent's tool-use instructions, so replacing it can
+    /// degrade tool behavior; prefer `system_prompt_append` unless you need
+    /// full control. Takes precedence over `system_prompt_append` when both
+    /// are set.
+    ///
+    /// Default: None
+    pub system_prompt: Option<String>,
+    /// Text appended to the agent's built-in system prompt. The base prompt
+    /// is always preserved; this never replaces it.
+    ///
+    /// Default: None
+    pub system_prompt_append: Option<String>,
+    /// Maximum number of turns before the session stops.
+    ///
+    /// Default: None
+    pub max_turns: Option<u32>,
+    /// Maximum spend for the session, in USD.
+    ///
+    /// Default: None
+    pub max_budget_usd: Option<f64>,
+    /// Which agent settings files are loaded (e.g. "user", "project",
+    /// "local"). When set, replaces the agent's default sources.
+    ///
+    /// Default: None
+    pub setting_sources: Option<Vec<String>>,
+    /// Inline agent settings object, passed to the agent verbatim.
+    ///
+    /// Default: None
+    pub settings: Option<serde_json::Value>,
+    /// Whether the agent emits progress summaries for subagents.
+    ///
+    /// Default: None
+    pub agent_progress_summaries: Option<bool>,
+    /// Whether subagent text output is forwarded to the main thread.
+    ///
+    /// Default: None
+    pub forward_subagent_text: Option<bool>,
+    /// Extra instructions shown to the model while in plan mode.
+    ///
+    /// Default: None
+    pub plan_mode_instructions: Option<String>,
+    /// Environment variables merged into the environment the agent runs
+    /// queries with; the agent's own environment is preserved.
+    ///
+    /// Default: None
+    pub env: Option<HashMap<String, String>>,
+}
+
 #[with_fallible_options]
 #[derive(Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -748,6 +803,10 @@ pub enum CustomAgentServerSettings {
         /// Default: {}
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Session options forwarded to the agent when creating a session.
+        ///
+        /// Default: None
+        session_meta: Option<AgentSessionMeta>,
     },
     // Used for the ACP extension migration
     #[serde(alias = "extension")]
@@ -777,6 +836,10 @@ pub enum CustomAgentServerSettings {
         /// Default: {}
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Session options forwarded to the agent when creating a session.
+        ///
+        /// Default: None
+        session_meta: Option<AgentSessionMeta>,
     },
 }
 

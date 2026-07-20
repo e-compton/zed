@@ -22,7 +22,7 @@ use project::agent_server_store::{
 use project::{AgentId, Project};
 use remote::remote_client::Interactive;
 use serde::Deserialize;
-use settings::{AgentConfigOptionValue, SettingsStore};
+use settings::{AgentConfigOptionValue, AgentSessionMeta, SettingsStore};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::rc::Rc;
@@ -411,6 +411,7 @@ pub struct AcpConnection {
 struct AcpConnectionDefaults {
     mode: Rc<RefCell<Option<acp::SessionModeId>>>,
     config_options: Rc<RefCell<HashMap<String, AgentConfigOptionValue>>>,
+    session_meta: Rc<RefCell<Option<AgentSessionMeta>>>,
 }
 
 impl AcpConnectionDefaults {
@@ -421,6 +422,7 @@ impl AcpConnectionDefaults {
         Self {
             mode: Rc::new(RefCell::new(mode)),
             config_options: Rc::new(RefCell::new(config_options)),
+            session_meta: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -432,39 +434,115 @@ impl AcpConnectionDefaults {
         self.config_options.borrow().get(config_id).cloned()
     }
 
+    /// The configured session options as the ACP `_meta` payload for session
+    /// new/load/resume requests, in the shape the Claude agent server reads:
+    /// `systemPrompt` (preset append) at the top level and everything else
+    /// camel-cased under `claudeCode.options`.
+    fn session_meta(&self) -> Option<acp::Meta> {
+        let session_meta = self.session_meta.borrow();
+        let session_meta = session_meta.as_ref()?;
+
+        let mut options = serde_json::Map::new();
+        let mut insert = |key: &str, value: Option<serde_json::Value>| {
+            if let Some(value) = value {
+                options.insert(key.to_string(), value);
+            }
+        };
+        insert("maxTurns", session_meta.max_turns.map(Into::into));
+        insert("maxBudgetUsd", session_meta.max_budget_usd.map(Into::into));
+        insert(
+            "settingSources",
+            session_meta
+                .setting_sources
+                .as_ref()
+                .map(|sources| sources.clone().into()),
+        );
+        insert("settings", session_meta.settings.clone());
+        insert(
+            "agentProgressSummaries",
+            session_meta.agent_progress_summaries.map(Into::into),
+        );
+        insert(
+            "forwardSubagentText",
+            session_meta.forward_subagent_text.map(Into::into),
+        );
+        insert(
+            "planModeInstructions",
+            session_meta
+                .plan_mode_instructions
+                .as_ref()
+                .map(|instructions| instructions.clone().into()),
+        );
+        insert(
+            "env",
+            session_meta.env.as_ref().map(|env| {
+                serde_json::Value::Object(
+                    env.iter()
+                        .map(|(key, value)| (key.clone(), value.clone().into()))
+                        .collect(),
+                )
+            }),
+        );
+
+        let mut meta = acp::Meta::new();
+        // The agent treats a string as a full replacement of its built-in
+        // prompt and an object as preset + append, so the two settings map to
+        // different JSON shapes.
+        if let Some(prompt) = &session_meta.system_prompt {
+            meta.insert("systemPrompt".to_string(), prompt.clone().into());
+        } else if let Some(append) = &session_meta.system_prompt_append {
+            meta.insert(
+                "systemPrompt".to_string(),
+                serde_json::json!({ "append": append }),
+            );
+        }
+        if !options.is_empty() {
+            meta.insert(
+                "claudeCode".to_string(),
+                serde_json::json!({ "options": options }),
+            );
+        }
+        (!meta.is_empty()).then_some(meta)
+    }
+
     fn set(
         &self,
         mode: Option<acp::SessionModeId>,
         config_options: HashMap<String, AgentConfigOptionValue>,
+        session_meta: Option<AgentSessionMeta>,
     ) {
         *self.mode.borrow_mut() = mode;
         *self.config_options.borrow_mut() = config_options;
+        *self.session_meta.borrow_mut() = session_meta;
     }
 
     fn refresh_from_settings(&self, agent_id: &AgentId, cx: &App) {
         let Some(settings_store) = cx.try_global::<SettingsStore>() else {
-            self.set(None, HashMap::default());
+            self.set(None, HashMap::default(), None);
             return;
         };
         let settings = settings_store.get::<AllAgentServersSettings>(None);
         let Some(agent_settings) = settings.get(agent_id.as_ref()) else {
-            self.set(None, HashMap::default());
+            self.set(None, HashMap::default(), None);
             return;
         };
 
-        let default_config_options = match agent_settings {
+        let (default_config_options, session_meta) = match agent_settings {
             CustomAgentServerSettings::Custom {
                 default_config_options,
+                session_meta,
                 ..
             }
             | CustomAgentServerSettings::Registry {
                 default_config_options,
+                session_meta,
                 ..
-            } => default_config_options.clone(),
+            } => (default_config_options.clone(), session_meta.clone()),
         };
         self.set(
             agent_settings.default_mode().map(acp::SessionModeId::new),
             default_config_options,
+            session_meta,
         );
     }
 
@@ -1593,9 +1671,10 @@ impl AgentConnection for AcpConnection {
         let mcp_servers = mcp_servers_for_project(&project, cx);
 
         cx.spawn(async move |cx| {
+            let session_meta = self.defaults.session_meta();
             let response = self
                 .connection
-                .send_request(directories.into_new_session_request(mcp_servers))
+                .send_request(directories.into_new_session_request(mcp_servers).meta(session_meta))
                 .block_task()
             .await
             .map_err(map_acp_error)?;
@@ -1722,6 +1801,7 @@ impl AgentConnection for AcpConnection {
         }
 
         let mcp_servers = mcp_servers_for_project(&project, cx);
+        let session_meta = self.defaults.session_meta();
         self.open_or_create_session(
             session_id,
             project,
@@ -1731,7 +1811,9 @@ impl AgentConnection for AcpConnection {
                 Box::pin(async move {
                     let response = connection
                         .send_request(
-                            directories.into_load_session_request(session_id.clone(), mcp_servers),
+                            directories
+                                .into_load_session_request(session_id.clone(), mcp_servers)
+                                .meta(session_meta),
                         )
                         .block_task()
                         .await
@@ -1766,6 +1848,7 @@ impl AgentConnection for AcpConnection {
         }
 
         let mcp_servers = mcp_servers_for_project(&project, cx);
+        let session_meta = self.defaults.session_meta();
         self.open_or_create_session(
             session_id,
             project,
@@ -1776,7 +1859,8 @@ impl AgentConnection for AcpConnection {
                     let response = connection
                         .send_request(
                             directories
-                                .into_resume_session_request(session_id.clone(), mcp_servers),
+                                .into_resume_session_request(session_id.clone(), mcp_servers)
+                                .meta(session_meta),
                         )
                         .block_task()
                         .await
@@ -3455,6 +3539,7 @@ mod tests {
                             AgentConfigOptionValue::from("manual"),
                         )]),
                         favorite_config_option_values: HashMap::default(),
+                        session_meta: None,
                     }
                     .into(),
                 )])),
@@ -3489,6 +3574,73 @@ mod tests {
         assert_eq!(harness.connection.defaults.config_option("mode"), None);
     }
 
+    #[test]
+    fn session_meta_translates_to_agent_meta_shape() {
+        let defaults = AcpConnectionDefaults::default();
+        assert_eq!(defaults.session_meta(), None);
+
+        defaults.set(
+            None,
+            HashMap::default(),
+            Some(AgentSessionMeta {
+                system_prompt: None,
+                system_prompt_append: Some("End every reply with PINEAPPLE".into()),
+                max_turns: Some(1),
+                max_budget_usd: Some(2.5),
+                setting_sources: Some(vec!["user".into()]),
+                settings: Some(serde_json::json!({"spinnerTipsEnabled": false})),
+                agent_progress_summaries: Some(true),
+                forward_subagent_text: Some(false),
+                plan_mode_instructions: Some("plan carefully".into()),
+                env: Some(HashMap::from_iter([(
+                    "FOO".to_string(),
+                    "bar".to_string(),
+                )])),
+            }),
+        );
+
+        let meta = defaults.session_meta().expect("meta should be present");
+        assert_eq!(
+            serde_json::Value::Object(meta),
+            serde_json::json!({
+                "systemPrompt": { "append": "End every reply with PINEAPPLE" },
+                "claudeCode": {
+                    "options": {
+                        "maxTurns": 1,
+                        "maxBudgetUsd": 2.5,
+                        "settingSources": ["user"],
+                        "settings": { "spinnerTipsEnabled": false },
+                        "agentProgressSummaries": true,
+                        "forwardSubagentText": false,
+                        "planModeInstructions": "plan carefully",
+                        "env": { "FOO": "bar" }
+                    }
+                }
+            })
+        );
+
+        // A full override is sent as a plain string (the agent's replacement
+        // form) and wins over an append when both are set.
+        defaults.set(
+            None,
+            HashMap::default(),
+            Some(AgentSessionMeta {
+                system_prompt: Some("You are a pirate.".into()),
+                system_prompt_append: Some("ignored".into()),
+                ..Default::default()
+            }),
+        );
+        let meta = defaults.session_meta().expect("meta should be present");
+        assert_eq!(
+            serde_json::Value::Object(meta),
+            serde_json::json!({ "systemPrompt": "You are a pirate." })
+        );
+
+        // An empty block produces no meta at all, keeping requests unchanged.
+        defaults.set(None, HashMap::default(), Some(AgentSessionMeta::default()));
+        assert_eq!(defaults.session_meta(), None);
+    }
+
     #[gpui::test]
     async fn default_config_options_apply_boolean_defaults(cx: &mut gpui::TestAppContext) {
         let (connection, set_config_requests) = connect_config_defaults_test_agent(cx).await;
@@ -3498,6 +3650,7 @@ mod tests {
                 "web_search".to_string(),
                 AgentConfigOptionValue::Boolean(true),
             )]),
+            None,
         );
         let config_options = Rc::new(RefCell::new(vec![acp::SessionConfigOption::boolean(
             "web_search",
